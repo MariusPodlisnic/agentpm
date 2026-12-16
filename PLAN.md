@@ -31,6 +31,21 @@
 - Implement `agentpm install <name>` and `agentpm uninstall <name>`.
 - **Verify:** End-to-end tests using temporary directories confirm config merging preserves existing user servers and creates `.bak` files.
 
+## Phase 3.5: Shareable Bundles & Profile Switching
+- Add Pydantic models in `models.py` for `BundleManifest` (`agentpm-bundle.json`) and `BundleLock`.
+- Create `src/agentpm/services/bundles.py`:
+  - `export_bundle(clients, name, output_path)`: Scans configured clients, collects installed plugins/skills/MCPs, scrubs all env values into `required_env`, and writes `agentpm-bundle.json`.
+  - `fetch_bundle(source)`: Resolves local paths, `gh:owner/repo` shorthand, and GitHub Gist URLs.
+  - `install_bundle(source, target_clients)`: Displays a summary table of everything in the bundle, asks for confirmation, prompts for `required_env` secrets, and installs all plugins/MCPs via `installer.py`.
+  - `activate_bundle(name)` / `deactivate_bundle(name)`: Toggles which bundle's MCP servers and skills are active in target client configs to prevent tool overload.
+- Wire CLI commands in `cli.py`:
+  - `agentpm bundle export --name <name>`
+  - `agentpm bundle install <source> --to cursor,claude,antigravity`
+  - `agentpm bundle use <name>`
+  - `agentpm bundle list`
+- Add a **Bundles** tab to the Phase 5 Textual TUI showing curated community bundles (loaded from a `bundles/` folder in your GitHub repo) with one-key (`i`) installation.
+- **Verify:** Unit tests confirm exported bundles contain zero leaked env values or local paths, and switching between two test bundles updates client MCP configs cleanly without deleting unmanaged user servers.
+
 ## Phase 4: `agentpm doctor` Diagnostics
 - Implement `agentpm doctor` to inspect all configured MCP servers and installed skills:
   - Verify `stdio` executables exist on `PATH` (`node`, `npx`, `uvx`, `python`, `docker`).
@@ -51,3 +66,5 @@
 - Configure PyPI (`uv tool install agentpm`) and a Homebrew tap formula.
 - Write `README.md` with a 10-second `VHS` demo GIF (`demo.tape`) showing: search -> pick client -> install -> `agentpm doctor` all green.
 - **Verify:** `ruff check . && mypy src && pytest` all pass cleanly.
+
+
