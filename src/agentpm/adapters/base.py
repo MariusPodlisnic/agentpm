@@ -8,7 +8,11 @@ from pathlib import Path
 from typing import Any
 
 from agentpm.models import InstallScope, RollbackClientResult
-from agentpm.services.validator import ensure_within_root, parse_skill_frontmatter
+from agentpm.services.validator import (
+    PathContainmentError,
+    ensure_within_root,
+    parse_skill_frontmatter,
+)
 
 
 class ConfigFormatError(ValueError):
@@ -252,6 +256,36 @@ class ClientAdapter(ABC):
             for name, server in raw_servers.items()
             if isinstance(name, str) and isinstance(server, dict)
         }
+
+    def list_skills(self) -> dict[str, Path]:
+        if self._skills_dir is None or not self._skills_dir.exists():
+            return {}
+        try:
+            ensure_within_root(self._skills_dir, self._skills_dir)
+        except PathContainmentError:
+            return {}
+        if not self._skills_dir.is_dir():
+            return {}
+
+        discovered: dict[str, Path] = {}
+        for entry in sorted(self._skills_dir.iterdir()):
+            if entry.name.startswith(".") or entry.name.endswith(".bak"):
+                continue
+            try:
+                resolved_entry = ensure_within_root(self._skills_dir, entry)
+                if not resolved_entry.is_dir():
+                    continue
+                skill_file = resolved_entry / "SKILL.md"
+                ensure_within_root(self._skills_dir, skill_file)
+                _validate_skill_source_dir(resolved_entry)
+                frontmatter = parse_skill_frontmatter(
+                    skill_file.read_text(encoding="utf-8-sig")
+                )
+                safe_name = _validate_skill_name(frontmatter.name)
+            except (PathContainmentError, ValueError, OSError, UnicodeDecodeError):
+                continue
+            discovered[safe_name] = resolved_entry
+        return discovered
 
     def upsert_servers(self, servers: dict[str, dict[str, Any]]) -> Path | None:
         config = self.read_config()

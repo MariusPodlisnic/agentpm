@@ -376,3 +376,39 @@ def test_claude_code_project_detection_and_claude_desktop_project_guard(tmp_path
     with pytest.raises(ValueError, match="does not support project scope"):
         claude_project.upsert_servers({"srv": {"command": "npx"}})
 
+
+def test_adapter_list_skills_enforces_containment_and_skips_backups(tmp_path: Path) -> None:
+    project = tmp_path / "repo"
+    project.mkdir()
+    adapter = CursorAdapter(scope="project", project_dir=project, home_dir=tmp_path)
+
+    valid_skill = project / ".cursor" / "skills" / "valid-skill"
+    valid_skill.mkdir(parents=True)
+    (valid_skill / "SKILL.md").write_text(
+        "---\nname: valid-skill\ndescription: Valid skill.\n---\n",
+        encoding="utf-8",
+    )
+
+    backup_skill = project / ".cursor" / "skills" / "valid-skill.bak"
+    backup_skill.mkdir(parents=True)
+    (backup_skill / "SKILL.md").write_text(
+        "---\nname: backup-skill\ndescription: Backup skill.\n---\n",
+        encoding="utf-8",
+    )
+
+    outside_skill = tmp_path / "outside-secret-skill"
+    outside_skill.mkdir()
+    (outside_skill / "SKILL.md").write_text(
+        "---\nname: outside-secret\ndescription: Must never be read.\n---\n",
+        encoding="utf-8",
+    )
+    (project / ".cursor" / "skills" / "escaping-dir").symlink_to(outside_skill)
+
+    escaped_file_skill = project / ".cursor" / "skills" / "escaping-file"
+    escaped_file_skill.mkdir()
+    (escaped_file_skill / "SKILL.md").symlink_to(outside_skill / "SKILL.md")
+
+    listed = adapter.list_skills()
+    assert list(listed.keys()) == ["valid-skill"]
+    assert listed["valid-skill"] == valid_skill.resolve()
+

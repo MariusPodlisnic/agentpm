@@ -7,6 +7,7 @@ import pytest
 from agentpm.adapters import ClaudeAdapter, CursorAdapter, VsCodeAdapter
 from agentpm.models import BundleManifest
 from agentpm.services.bundles import (
+    BundleError,
     BundleNotFoundError,
     activate_bundle,
     deactivate_bundle,
@@ -710,7 +711,8 @@ def test_export_bundle_project_scope_exports_servers_and_standalone_skill_source
     assert "studio-mcp" in exported.mcp_servers
     assert "studio-remote" in exported.mcp_servers
     assert exported.mcp_servers["studio-mcp"].command == "${HOME}/.local/bin/studio-mcp"
-    assert set(exported.required_env) == {"Authorization", "STUDIO_API_KEY"}
+    assert set(exported.required_env) == {"STUDIO_TOKEN", "STUDIO_API_KEY"}
+    assert exported.mcp_servers["studio-remote"].headers == {"Authorization": "${STUDIO_TOKEN}"}
     assert "shader-helper" in exported.skills
     assert any(
         entry.name == "shader-helper" and entry.source == "${HOME}/skills/shader-helper"
@@ -779,3 +781,395 @@ def test_reinstall_active_bundle_reconciles_dropped_skills_and_project_warnings(
     assert not (project / ".cursor" / "skills" / "skill-old").exists()
     assert (project / ".cursor" / "skills" / "skill-new" / "SKILL.md").is_file()
     assert not (project / ".agentpm" / "plugins" / "bundle--evo-pack--skill-old").exists()
+
+
+def test_install_bundle_expands_home_and_resolves_project_relative_skill_sources_safely(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_home = tmp_path / "fake-home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    other_cwd = tmp_path / "other-cwd"
+    other_cwd.mkdir()
+    monkeypatch.chdir(other_cwd)
+
+    home_skill = fake_home / "home-skills" / "home-skill"
+    home_skill.mkdir(parents=True)
+    (home_skill / "SKILL.md").write_text(
+        "---\nname: home-skill\ndescription: From home.\n---\n",
+        encoding="utf-8",
+    )
+
+    project = tmp_path / "repo"
+    rel_skill = project / "local-skills" / "rel-skill"
+    rel_skill.mkdir(parents=True)
+    (rel_skill / "SKILL.md").write_text(
+        "---\nname: rel-skill\ndescription: From project relative path.\n---\n",
+        encoding="utf-8",
+    )
+
+    outside_skill = tmp_path / "outside-skill"
+    outside_skill.mkdir()
+    (outside_skill / "SKILL.md").write_text(
+        "---\nname: outside-skill\ndescription: Outside.\n---\n",
+        encoding="utf-8",
+    )
+
+    cursor = CursorAdapter(scope="project", project_dir=project, home_dir=fake_home)
+    bundle_file = tmp_path / "portable-skills.json"
+    bundle_file.write_text(
+        json.dumps(
+            {
+                "name": "portable-skills",
+                "skill_sources": [
+                    {"name": "home-skill", "source": "${HOME}/home-skills/home-skill"},
+                    {"name": "rel-skill", "source": "local-skills/rel-skill"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    result = install_bundle(
+        str(bundle_file),
+        adapters=[cursor],
+        confirm=lambda _: True,
+        scope="project",
+        project_dir=project,
+    )
+    assert set(result.synced_skills) == {"home-skill", "rel-skill"}
+    assert (project / ".cursor" / "skills" / "home-skill" / "SKILL.md").is_file()
+    assert (project / ".cursor" / "skills" / "rel-skill" / "SKILL.md").is_file()
+
+    escape_bundle = tmp_path / "escape-skills.json"
+    escape_bundle.write_text(
+        json.dumps(
+            {
+                "name": "escape-skills",
+                "skill_sources": [
+                    {"name": "outside-skill", "source": "../outside-skill"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(BundleError):
+        install_bundle(
+            str(escape_bundle),
+            adapters=[cursor],
+            confirm=lambda _: True,
+            scope="project",
+            project_dir=project,
+        )
+
+
+def test_export_bundle_preserves_secret_header_env_refs_and_round_trips(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_home = tmp_path / "fake-home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    project = tmp_path / "repo"
+    project.mkdir()
+    vscode = VsCodeAdapter(scope="project", project_dir=project, home_dir=fake_home)
+
+    vscode.upsert_servers(
+        {
+            "bearer-ref-srv": {
+                "type": "streamable-http",
+                "url": "https://docs.example.com/mcp",
+                "headers": {"Authorization": "Bearer ${env:DOCS_KEY}"},
+            },
+            "bare-ref-srv": {
+                "type": "streamable-http",
+                "url": "https://studio.example.com/mcp",
+                "headers": {"Authorization": "${env:STUDIO_TOKEN}"},
+            },
+            "literal-secret-srv": {
+                "type": "streamable-http",
+                "url": "https://raw.example.com/mcp",
+                "headers": {"Authorization": "Bearer raw-secret-token"},
+            },
+        }
+    )
+
+    exported_path = tmp_path / "roundtrip-bundle.json"
+    exported = export_bundle(
+        clients=[vscode],
+        name="header-roundtrip",
+        output_path=exported_path,
+        scope="project",
+        project_dir=project,
+    )
+    raw_exported = exported_path.read_text(encoding="utf-8")
+    assert "raw-secret-token" not in raw_exported
+    assert "${env:" not in raw_exported
+    assert set(exported.required_env) == {"Authorization", "DOCS_KEY", "STUDIO_TOKEN"}
+    assert exported.mcp_servers["bearer-ref-srv"].headers == {"Authorization": "Bearer ${DOCS_KEY}"}
+    assert exported.mcp_servers["bare-ref-srv"].headers == {"Authorization": "${STUDIO_TOKEN}"}
+    assert exported.mcp_servers["literal-secret-srv"].headers == {}
+
+    project_two = tmp_path / "repo-two"
+    project_two.mkdir()
+    cursor_two = CursorAdapter(scope="project", project_dir=project_two, home_dir=fake_home)
+    vscode_two = VsCodeAdapter(scope="project", project_dir=project_two, home_dir=fake_home)
+    install_bundle(
+        str(exported_path),
+        adapters=[cursor_two, vscode_two],
+        confirm=lambda _: True,
+        scope="project",
+        project_dir=project_two,
+    )
+
+    cursor_cfg = json.loads((project_two / ".cursor" / "mcp.json").read_text(encoding="utf-8"))
+    vscode_cfg = json.loads((project_two / ".vscode" / "mcp.json").read_text(encoding="utf-8"))
+    assert cursor_cfg["mcpServers"]["bearer-ref-srv"]["headers"] == {
+        "Authorization": "Bearer ${DOCS_KEY}"
+    }
+    assert cursor_cfg["mcpServers"]["bare-ref-srv"]["headers"] == {
+        "Authorization": "${STUDIO_TOKEN}"
+    }
+    assert vscode_cfg["servers"]["bearer-ref-srv"]["headers"] == {
+        "Authorization": "Bearer ${env:DOCS_KEY}"
+    }
+    assert vscode_cfg["servers"]["bare-ref-srv"]["headers"] == {
+        "Authorization": "${env:STUDIO_TOKEN}"
+    }
+
+
+def test_activate_bundle_rewrites_env_refs_for_global_bundle_with_write_secrets_false(
+    tmp_path: Path,
+) -> None:
+    agentpm_home = tmp_path / "agentpm-home"
+    cursor_cfg = tmp_path / "cursor" / "mcp.json"
+    vscode_cfg = tmp_path / "vscode" / "mcp.json"
+    cursor = CursorAdapter(config_path=cursor_cfg)
+    vscode = VsCodeAdapter(config_path=vscode_cfg)
+
+    ref_bundle = tmp_path / "global-ref.json"
+    ref_bundle.write_text(
+        json.dumps(
+            {
+                "name": "global-ref-pack",
+                "mcp_servers": {
+                    "cloud": {
+                        "name": "cloud",
+                        "transport": "stdio",
+                        "command": "npx",
+                        "args": ["-y", "cloud-mcp"],
+                        "required_env": ["CLOUD_API_KEY"],
+                    }
+                },
+                "required_env": ["CLOUD_API_KEY"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    other_bundle = tmp_path / "other.json"
+    other_bundle.write_text(json.dumps({"name": "other-pack"}), encoding="utf-8")
+
+    install_bundle(
+        str(ref_bundle),
+        adapters=[cursor, vscode],
+        confirm=lambda _: True,
+        secret_prompt=lambda _, key: (_ for _ in ()).throw(
+            AssertionError(f"Should not prompt for {key}")
+        ),
+        base_dir=agentpm_home,
+        scope="global",
+        write_secrets=False,
+    )
+    lock = list_bundles(base_dir=agentpm_home, scope="global")
+    assert lock.bundles["global-ref-pack"].write_secrets is False
+
+    install_bundle(
+        str(other_bundle),
+        adapters=[cursor, vscode],
+        confirm=lambda _: True,
+        base_dir=agentpm_home,
+        scope="global",
+    )
+    activate_bundle(
+        "global-ref-pack",
+        adapters=[cursor, vscode],
+        base_dir=agentpm_home,
+        scope="global",
+    )
+
+    cursor_data = json.loads(cursor_cfg.read_text(encoding="utf-8"))
+    vscode_data = json.loads(vscode_cfg.read_text(encoding="utf-8"))
+    assert cursor_data["mcpServers"]["cloud"]["env"] == {"CLOUD_API_KEY": "${CLOUD_API_KEY}"}
+    assert vscode_data["servers"]["cloud"]["env"] == {"CLOUD_API_KEY": "${env:CLOUD_API_KEY}"}
+
+
+def test_export_bundle_skips_active_bundle_skills_and_escaping_symlinks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_home = tmp_path / "fake-home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    project = tmp_path / "repo"
+    project.mkdir()
+
+    bundle_skill = tmp_path / "bundle-only"
+    bundle_skill.mkdir()
+    (bundle_skill / "SKILL.md").write_text(
+        "---\nname: bundle-only\ndescription: Owned by active bundle.\n---\n",
+        encoding="utf-8",
+    )
+
+    standalone_skill = fake_home / "skills" / "standalone-one"
+    standalone_skill.mkdir(parents=True)
+    (standalone_skill / "SKILL.md").write_text(
+        "---\nname: standalone-one\ndescription: Standalone.\n---\n",
+        encoding="utf-8",
+    )
+
+    outside_skill = tmp_path / "outside-secret"
+    outside_skill.mkdir()
+    (outside_skill / "SKILL.md").write_text(
+        "---\nname: secret-leak\ndescription: Must not read.\n---\n",
+        encoding="utf-8",
+    )
+
+    cursor = CursorAdapter(scope="project", project_dir=project, home_dir=fake_home)
+    PluginInstaller(scope="project", project_dir=project).install(
+        str(standalone_skill),
+        adapters=[cursor],
+    )
+
+    bundle_file = tmp_path / "active.json"
+    bundle_file.write_text(
+        json.dumps(
+            {
+                "name": "active-pack",
+                "skill_sources": [{"name": "bundle-only", "source": str(bundle_skill)}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    install_bundle(
+        str(bundle_file),
+        adapters=[cursor],
+        confirm=lambda _: True,
+        scope="project",
+        project_dir=project,
+    )
+
+    manual_skill = project / ".cursor" / "skills" / "manual-skill"
+    manual_skill.mkdir(parents=True)
+    (manual_skill / "SKILL.md").write_text(
+        "---\nname: manual-skill\ndescription: User project skill.\n---\n",
+        encoding="utf-8",
+    )
+    (project / ".cursor" / "skills" / "evil-link").symlink_to(outside_skill)
+
+    exported = export_bundle(
+        clients=[cursor],
+        name="clean-export",
+        output_path=tmp_path / "clean.json",
+        scope="project",
+        project_dir=project,
+    )
+    exported_skill_names = {entry.name for entry in exported.skill_sources}
+    assert "bundle-only" not in exported_skill_names
+    assert "secret-leak" not in exported_skill_names
+    assert exported_skill_names == {"standalone-one", "manual-skill"}
+
+
+def test_bundle_switch_and_reinstall_clean_previously_targeted_clients_when_narrowed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    project = tmp_path / "repo"
+    (project / ".cursor").mkdir(parents=True)
+    (project / ".vscode").mkdir(parents=True)
+
+    skill_a = tmp_path / "skill-a"
+    skill_a.mkdir()
+    (skill_a / "SKILL.md").write_text(
+        "---\nname: skill-a\ndescription: Skill A.\n---\n",
+        encoding="utf-8",
+    )
+
+    pack_a = tmp_path / "pack-a.json"
+    pack_a.write_text(
+        json.dumps(
+            {
+                "name": "pack-a",
+                "skill_sources": [{"name": "skill-a", "source": str(skill_a)}],
+                "mcp_servers": {
+                    "srv-a": {
+                        "name": "srv-a",
+                        "transport": "stdio",
+                        "command": "npx",
+                        "args": ["-y", "srv-a"],
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    pack_b = tmp_path / "pack-b.json"
+    pack_b.write_text(json.dumps({"name": "pack-b"}), encoding="utf-8")
+
+    install_bundle(
+        str(pack_a),
+        target_clients=["cursor", "vscode"],
+        confirm=lambda _: True,
+        scope="project",
+        project_dir=project,
+    )
+    assert (project / ".cursor" / "skills" / "skill-a" / "SKILL.md").is_file()
+    assert (project / ".github" / "skills" / "skill-a" / "SKILL.md").is_file()
+    assert "srv-a" in json.loads((project / ".vscode" / "mcp.json").read_text(encoding="utf-8"))[
+        "servers"
+    ]
+
+    install_bundle(
+        str(pack_b),
+        target_clients=["cursor"],
+        confirm=lambda _: True,
+        scope="project",
+        project_dir=project,
+    )
+    assert not (project / ".cursor" / "skills" / "skill-a").exists()
+    assert not (project / ".github" / "skills" / "skill-a").exists()
+    assert "srv-a" not in json.loads(
+        (project / ".cursor" / "mcp.json").read_text(encoding="utf-8")
+    )["mcpServers"]
+    assert "srv-a" not in json.loads(
+        (project / ".vscode" / "mcp.json").read_text(encoding="utf-8")
+    )["servers"]
+
+    install_bundle(
+        str(pack_a),
+        target_clients=["cursor", "vscode"],
+        confirm=lambda _: True,
+        scope="project",
+        project_dir=project,
+    )
+    assert (project / ".github" / "skills" / "skill-a" / "SKILL.md").is_file()
+
+    install_bundle(
+        str(pack_a),
+        target_clients=["cursor"],
+        confirm=lambda _: True,
+        scope="project",
+        project_dir=project,
+    )
+    assert (project / ".cursor" / "skills" / "skill-a" / "SKILL.md").is_file()
+    assert "srv-a" in json.loads(
+        (project / ".cursor" / "mcp.json").read_text(encoding="utf-8")
+    )["mcpServers"]
+    assert not (project / ".github" / "skills" / "skill-a").exists()
+    assert "srv-a" not in json.loads(
+        (project / ".vscode" / "mcp.json").read_text(encoding="utf-8")
+    )["servers"]

@@ -420,6 +420,7 @@ class BundleLockEntry(BaseModel):
     source: str
     active: bool = False
     scope: InstallScope = "global"
+    write_secrets: bool | None = None
     clients: list[str] = Field(default_factory=list)
     server_names: list[str] = Field(default_factory=list)
     plugin_names: list[str] = Field(default_factory=list)

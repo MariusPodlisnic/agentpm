@@ -39,7 +39,6 @@ from agentpm.services.installer import (
 from agentpm.services.validator import (
     PathContainmentError,
     ensure_within_root,
-    parse_skill_frontmatter,
     validate_plugin,
 )
 
@@ -196,17 +195,33 @@ def _scrub_server_entry(
         for header_key, header_val in raw_headers.items():
             if not isinstance(header_key, str) or not isinstance(header_val, str):
                 continue
-            env_ref_match = _ENV_REF_PATTERN.match(header_val.strip())
-            if is_secret_env_key(header_key) or "bearer " in header_val.lower():
-                if env_ref_match is not None and not is_secret_env_key(header_key):
-                    required_env.add(env_ref_match.group(1))
-                else:
-                    required_env.add(header_key.strip())
-            elif env_ref_match is not None:
-                env_key = env_ref_match.group(1)
-                required_env.add(env_key)
-                if header_key.strip() != env_key:
-                    clean_headers[header_key] = f"${{{env_key}}}"
+            env_refs = _EMBEDDED_ENV_REF_PATTERN.findall(header_val)
+            is_secret_header = (
+                is_secret_env_key(header_key) or "bearer " in header_val.lower()
+            )
+            if is_secret_header:
+                if env_refs:
+                    residual = _EMBEDDED_ENV_REF_PATTERN.sub("", header_val).strip().lower()
+                    if residual in {"", "bearer", "basic", "token"}:
+                        for env_key in env_refs:
+                            required_env.add(env_key)
+                        clean_headers[header_key] = _EMBEDDED_ENV_REF_PATTERN.sub(
+                            lambda match: f"${{{match.group(1)}}}",
+                            header_val,
+                        )
+                        continue
+                required_env.add(header_key.strip())
+                continue
+            if env_refs:
+                for env_key in env_refs:
+                    required_env.add(env_key)
+                normalized_val = _EMBEDDED_ENV_REF_PATTERN.sub(
+                    lambda match: f"${{{match.group(1)}}}",
+                    header_val,
+                )
+                clean_headers[header_key] = sanitize_portable_string(
+                    normalized_val, home_dir=home_dir, plugin_roots=plugin_roots
+                )
             else:
                 clean_headers[header_key] = sanitize_portable_string(
                     header_val, home_dir=home_dir, plugin_roots=plugin_roots
@@ -366,34 +381,29 @@ def export_bundle(
         )
 
     if scope == "project" and resolved_project_dir is not None:
+        lock = _read_bundle_lock(resolved_base_dir)
+        active_bundle_skills = {
+            skill_name
+            for lock_entry in lock.bundles.values()
+            if lock_entry.active
+            for skill_name in lock_entry.skill_names
+        }
         resolved_project = resolved_project_dir.resolve()
         for adapter in clients:
-            if adapter.skills_dir is None or not adapter.skills_dir.is_dir():
-                continue
-            for entry in sorted(adapter.skills_dir.iterdir()):
-                if not entry.is_dir() or entry.name.endswith(".bak"):
-                    continue
-                skill_file = entry / "SKILL.md"
-                if not skill_file.is_file():
+            for skill_name, skill_path in adapter.list_skills().items():
+                if skill_name in skills or skill_name in active_bundle_skills:
                     continue
                 try:
-                    frontmatter = parse_skill_frontmatter(
-                        skill_file.read_text(encoding="utf-8-sig")
-                    )
-                except (OSError, UnicodeDecodeError, ValidationError, ValueError):
+                    contained_path = ensure_within_root(resolved_project, skill_path)
+                except PathContainmentError:
                     continue
-                if frontmatter.name in skills:
-                    continue
-                resolved_entry = entry.resolve()
-                if not resolved_entry.is_relative_to(resolved_project):
-                    continue
-                rel_source = resolved_entry.relative_to(resolved_project).as_posix()
-                skills.add(frontmatter.name)
-                entry_key = (frontmatter.name, rel_source)
+                rel_source = contained_path.relative_to(resolved_project).as_posix()
+                skills.add(skill_name)
+                entry_key = (skill_name, rel_source)
                 if entry_key not in seen_skill_entries:
                     seen_skill_entries.add(entry_key)
                     skill_sources.append(
-                        BundleSkillEntry(name=frontmatter.name, source=rel_source)
+                        BundleSkillEntry(name=skill_name, source=rel_source)
                     )
 
     mcp_servers: dict[str, BundleMcpServer] = {}
@@ -782,10 +792,44 @@ def _validate_skill_key(skill_name: str) -> str:
     return stripped
 
 
+def _resolve_skill_source(source: str, project_dir: Path | None) -> str:
+    stripped = source.strip()
+    if not stripped:
+        raise BundleError("Bundle skill source must not be empty")
+    if "${HOME}" in stripped:
+        stripped = stripped.replace("${HOME}", str(Path.home().resolve()))
+    if stripped.startswith(("https://", "http://", "git@", "gh:")):
+        return stripped
+    if ":" in stripped:
+        return stripped
+
+    candidate = Path(stripped).expanduser()
+    if candidate.is_absolute():
+        return str(candidate)
+
+    if project_dir is not None:
+        raw_target = project_dir / candidate
+        try:
+            contained = ensure_within_root(project_dir, raw_target)
+        except PathContainmentError as exc:
+            raise BundleError(
+                f"Bundle skill source '{source}' escapes project directory '{project_dir}'"
+            ) from exc
+        if contained.exists() or raw_target.is_symlink():
+            return str(contained)
+        if stripped.startswith((".", "/")) or "\\" in stripped:
+            raise BundleError(
+                f"Bundle skill source '{source}' not found inside '{project_dir}'"
+            )
+
+    return stripped
+
+
 def _stage_bundle_skill_entry(
     bundle_name: str,
     entry: BundleSkillEntry,
     installer: PluginInstaller,
+    project_dir: Path | None = None,
 ) -> tuple[dict[str, Path], list[str]]:
     installer.plugins_dir.mkdir(parents=True, exist_ok=True)
     safe_bundle = _safe_bundle_stage_segment(bundle_name)
@@ -799,9 +843,10 @@ def _stage_bundle_skill_entry(
     except PathContainmentError as exc:
         raise BundleError(str(exc)) from exc
 
+    resolved_source = _resolve_skill_source(entry.source, project_dir)
     with tempfile.TemporaryDirectory() as staging_str:
         try:
-            staged_dir, warnings = installer._stage_source(entry.source, Path(staging_str))
+            staged_dir, warnings = installer._stage_source(resolved_source, Path(staging_str))
         except InstallError as exc:
             raise BundleError(
                 f"Failed to stage bundle skill '{entry.name}' from '{entry.source}': {exc}"
@@ -878,6 +923,9 @@ def _resolve_bundle_adapters(
     project_dir: Path | None,
 ) -> tuple[list[ClientAdapter], list[str]]:
     if adapters is not None:
+        if target_clients is not None:
+            allowed = set(target_clients)
+            return [adapter for adapter in adapters if adapter.client_name in allowed], []
         return adapters, []
     if scope == "global" and project_dir is None:
         return resolve_target_adapters(target_clients), []
@@ -886,6 +934,37 @@ def _resolve_bundle_adapters(
         scope=scope,
         project_dir=project_dir,
     )
+
+
+def _resolve_cleanup_adapters(
+    client_names: list[str],
+    current_adapters: list[ClientAdapter],
+    explicit_adapters: list[ClientAdapter] | None,
+    scope: InstallScope,
+    project_dir: Path | None,
+) -> list[ClientAdapter]:
+    if explicit_adapters is not None:
+        if not client_names:
+            return explicit_adapters
+        allowed = set(client_names)
+        matched = [adapter for adapter in explicit_adapters if adapter.client_name in allowed]
+        return matched if matched else explicit_adapters
+
+    by_name: dict[str, ClientAdapter] = {
+        adapter.client_name: adapter for adapter in current_adapters
+    }
+    requested = client_names if client_names else list(by_name.keys())
+    missing = [client_name for client_name in requested if client_name not in by_name]
+    if missing:
+        extra_adapters, _ = _resolve_bundle_adapters(
+            missing,
+            None,
+            scope,
+            project_dir,
+        )
+        for adapter in extra_adapters:
+            by_name[adapter.client_name] = adapter
+    return [by_name[client_name] for client_name in requested if client_name in by_name]
 
 
 def _default_env_ref(key: str) -> str:
@@ -1011,6 +1090,7 @@ def install_bundle(
             bundle.name,
             skill_entry,
             installer,
+            project_dir=resolved_project_dir,
         )
         staged_skill_paths.update(entry_paths)
         warnings.extend(entry_warnings)
@@ -1039,25 +1119,52 @@ def install_bundle(
     lock = _read_bundle_lock(resolved_base_dir)
     previous_entry = lock.bundles.get(bundle.name)
     if previous_entry is not None and previous_entry.active:
-        removed_server_names = [
-            srv for srv in previous_entry.server_names if srv not in materialized_servers
-        ]
-        protected_skills = _read_standalone_skills(
+        cleanup_adapters = _resolve_cleanup_adapters(
+            previous_entry.clients,
+            resolved_adapters,
+            adapters,
+            scope,
+            resolved_project_dir,
+        )
+        current_client_names = {adapter.client_name for adapter in resolved_adapters}
+        standalone_and_other_skills = _read_standalone_skills(
             resolved_base_dir,
             scope,
             resolved_project_dir,
-        ) | set(skill_names)
+        )
+        other_active_servers: set[str] = set()
         for other_name, other_entry in lock.bundles.items():
             if other_name != bundle.name and other_entry.active:
-                protected_skills.update(other_entry.skill_names)
-        removed_skill_names = [
-            sname for sname in previous_entry.skill_names if sname not in protected_skills
+                standalone_and_other_skills.update(other_entry.skill_names)
+                other_active_servers.update(other_entry.server_names)
+        retained_protected_skills = standalone_and_other_skills | set(skill_names)
+        dropped_server_names = [
+            srv for srv in previous_entry.server_names if srv not in materialized_servers
         ]
-        for adapter in resolved_adapters:
-            if removed_server_names:
-                adapter.remove_servers(removed_server_names)
-            if removed_skill_names:
-                adapter.remove_skills(removed_skill_names)
+        dropped_skill_names = [
+            sname
+            for sname in previous_entry.skill_names
+            if sname not in retained_protected_skills
+        ]
+        removed_client_servers = [
+            srv for srv in previous_entry.server_names if srv not in other_active_servers
+        ]
+        removed_client_skills = [
+            sname
+            for sname in previous_entry.skill_names
+            if sname not in standalone_and_other_skills
+        ]
+        for adapter in cleanup_adapters:
+            if adapter.client_name in current_client_names:
+                if dropped_server_names:
+                    adapter.remove_servers(dropped_server_names)
+                if dropped_skill_names:
+                    adapter.remove_skills(dropped_skill_names)
+            else:
+                if removed_client_servers:
+                    adapter.remove_servers(removed_client_servers)
+                if removed_client_skills:
+                    adapter.remove_skills(removed_client_skills)
 
     if previous_entry is not None:
         resolved_plugins_dir = installer.plugins_dir.resolve()
@@ -1090,6 +1197,7 @@ def install_bundle(
         source=source,
         active=False,
         scope=scope,
+        write_secrets=effective_write_secrets,
         clients=[adapter.client_name for adapter in resolved_adapters],
         server_names=list(materialized_servers.keys()),
         plugin_names=installed_plugins,
@@ -1101,12 +1209,13 @@ def install_bundle(
     )
     _write_bundle_lock(lock, resolved_base_dir)
 
-    switch_result = activate_bundle(
+    switch_result = _activate_bundle_impl(
         bundle.name,
-        adapters=resolved_adapters,
-        base_dir=resolved_base_dir,
+        resolved_adapters=resolved_adapters,
+        explicit_adapters=adapters,
+        resolved_base_dir=resolved_base_dir,
         scope=scope,
-        project_dir=resolved_project_dir,
+        resolved_project_dir=resolved_project_dir,
     )
 
     if staged_skill_paths:
@@ -1132,6 +1241,106 @@ def install_bundle(
         backups=switch_result.backups,
         post_install_notes=list(bundle.post_install_notes),
         warnings=_dedupe_ordered(warnings),
+    )
+
+
+def _activate_bundle_impl(
+    name: str,
+    *,
+    resolved_adapters: list[ClientAdapter],
+    explicit_adapters: list[ClientAdapter] | None,
+    resolved_base_dir: Path,
+    scope: InstallScope,
+    resolved_project_dir: Path | None,
+) -> BundleSwitchResult:
+    lock = _read_bundle_lock(resolved_base_dir)
+    target_entry = lock.bundles.get(name)
+    if target_entry is None:
+        raise BundleNotFoundError(f"Bundle '{name}' is not installed")
+
+    standalone_skills = _read_standalone_skills(
+        resolved_base_dir,
+        scope,
+        resolved_project_dir,
+    )
+    protected_skills = standalone_skills | set(target_entry.skill_names)
+
+    target_client_names = {adapter.client_name for adapter in resolved_adapters}
+    deactivated_bundles: list[str] = []
+    backups: dict[str, Path] = {}
+
+    for other_name, other_entry in lock.bundles.items():
+        if other_name == name or not other_entry.active:
+            continue
+        cleanup_adapters = _resolve_cleanup_adapters(
+            other_entry.clients,
+            resolved_adapters,
+            explicit_adapters,
+            scope,
+            resolved_project_dir,
+        )
+        shared_removable_servers = [
+            srv for srv in other_entry.server_names if srv not in target_entry.servers
+        ]
+        shared_removable_skills = [
+            sname for sname in other_entry.skill_names if sname not in protected_skills
+        ]
+        dropped_client_skills = [
+            sname for sname in other_entry.skill_names if sname not in standalone_skills
+        ]
+        for adapter in cleanup_adapters:
+            if adapter.client_name in target_client_names:
+                if shared_removable_servers:
+                    _, backup = adapter.remove_servers(shared_removable_servers)
+                    if backup is not None:
+                        backups[adapter.client_name] = backup
+                if shared_removable_skills:
+                    adapter.remove_skills(shared_removable_skills)
+            else:
+                if other_entry.server_names:
+                    _, backup = adapter.remove_servers(other_entry.server_names)
+                    if backup is not None:
+                        backups[adapter.client_name] = backup
+                if dropped_client_skills:
+                    adapter.remove_skills(dropped_client_skills)
+        other_entry.active = False
+        deactivated_bundles.append(other_name)
+
+    target_skills = {
+        skill_name: skill_path
+        for skill_name, skill_path in target_entry.skill_paths.items()
+        if skill_path.is_dir()
+    }
+    rewrite_env_refs = (
+        (not target_entry.write_secrets)
+        if target_entry.write_secrets is not None
+        else (target_entry.scope == "project")
+    )
+
+    updated_clients: list[str] = []
+    for adapter in resolved_adapters:
+        if target_entry.servers:
+            per_adapter_servers = _adapt_servers_for_client(
+                target_entry.servers,
+                adapter,
+                rewrite_env_refs=rewrite_env_refs,
+            )
+            backup = adapter.upsert_servers(per_adapter_servers)
+            if backup is not None:
+                backups[adapter.client_name] = backup
+        if target_skills:
+            adapter.install_skills(target_skills)
+        updated_clients.append(adapter.client_name)
+
+    target_entry.active = True
+    lock.active_bundle = name
+    _write_bundle_lock(lock, resolved_base_dir)
+
+    return BundleSwitchResult(
+        active_bundle=name,
+        deactivated_bundles=deactivated_bundles,
+        updated_clients=updated_clients,
+        backups=backups,
     )
 
 
@@ -1163,67 +1372,13 @@ def activate_bundle(
         scope,
         resolved_project_dir,
     )
-
-    standalone_skills = _read_standalone_skills(
-        resolved_base_dir,
-        scope,
-        resolved_project_dir,
-    )
-    protected_skills = standalone_skills | set(target_entry.skill_names)
-
-    deactivated_bundles: list[str] = []
-    backups: dict[str, Path] = {}
-
-    for other_name, other_entry in lock.bundles.items():
-        if other_name == name or not other_entry.active:
-            continue
-        removable_servers = [
-            srv for srv in other_entry.server_names if srv not in target_entry.servers
-        ]
-        removable_skills = [
-            sname for sname in other_entry.skill_names if sname not in protected_skills
-        ]
-        for adapter in resolved_adapters:
-            if removable_servers:
-                _, backup = adapter.remove_servers(removable_servers)
-                if backup is not None:
-                    backups[adapter.client_name] = backup
-            if removable_skills:
-                adapter.remove_skills(removable_skills)
-        other_entry.active = False
-        deactivated_bundles.append(other_name)
-
-    target_skills = {
-        skill_name: skill_path
-        for skill_name, skill_path in target_entry.skill_paths.items()
-        if skill_path.is_dir()
-    }
-    rewrite_env_refs = target_entry.scope == "project"
-
-    updated_clients: list[str] = []
-    for adapter in resolved_adapters:
-        if target_entry.servers:
-            per_adapter_servers = _adapt_servers_for_client(
-                target_entry.servers,
-                adapter,
-                rewrite_env_refs=rewrite_env_refs,
-            )
-            backup = adapter.upsert_servers(per_adapter_servers)
-            if backup is not None:
-                backups[adapter.client_name] = backup
-        if target_skills:
-            adapter.install_skills(target_skills)
-        updated_clients.append(adapter.client_name)
-
-    target_entry.active = True
-    lock.active_bundle = name
-    _write_bundle_lock(lock, resolved_base_dir)
-
-    return BundleSwitchResult(
-        active_bundle=name,
-        deactivated_bundles=deactivated_bundles,
-        updated_clients=updated_clients,
-        backups=backups,
+    return _activate_bundle_impl(
+        name,
+        resolved_adapters=resolved_adapters,
+        explicit_adapters=adapters,
+        resolved_base_dir=resolved_base_dir,
+        scope=scope,
+        resolved_project_dir=resolved_project_dir,
     )
 
 
