@@ -6,6 +6,7 @@ from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 TransportType = Literal["stdio", "streamable-http", "sse"]
 RegistryItemType = Literal["MCP", "Skill", "Plugin"]
 DiagnosticStatus = Literal["pass", "fail", "warn"]
+InstallScope = Literal["global", "project"]
 
 
 def _validate_non_blank(value: str, field_name: str) -> str:
@@ -163,6 +164,12 @@ class UninstallResult(BaseModel):
     backups: dict[str, Path] = Field(default_factory=dict)
 
 
+class RollbackClientResult(BaseModel):
+    client: str
+    restored_config: Path | None = None
+    restored_skills: list[str] = Field(default_factory=list)
+
+
 class BundleMcpServer(BaseModel):
     name: str
     transport: TransportType = "stdio"
@@ -268,6 +275,7 @@ __all__: list[str] = [
     "DiagnosticStatus",
     "DoctorReport",
     "InstallResult",
+    "InstallScope",
     "InstallState",
     "InstalledPluginRecord",
     "McpConfig",
@@ -275,6 +283,7 @@ __all__: list[str] = [
     "PluginManifest",
     "RegistryEntry",
     "RegistryItemType",
+    "RollbackClientResult",
     "SearchCacheEntry",
     "SearchResponse",
     "SkillFrontmatter",
