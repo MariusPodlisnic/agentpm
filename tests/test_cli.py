@@ -955,3 +955,48 @@ def test_cli_bundle_commands_support_scope_write_secrets_verify_and_notes(
     assert list_calls == ["project"]
     assert "unity-stack" in list_res.output
     assert "project" in list_res.output
+
+
+def test_cli_doctor_passes_scope_option(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: list[dict[str, object]] = []
+
+    def fake_doctor(
+        target_clients: list[str] | None = None,
+        scope: str = "all",
+        handshake_timeout: float = 5.0,
+    ) -> DoctorReport:
+        captured.append(
+            {
+                "target_clients": target_clients,
+                "scope": scope,
+                "handshake_timeout": handshake_timeout,
+            }
+        )
+        return DoctorReport(
+            checks=[
+                DiagnosticCheck(
+                    category="MCP Server",
+                    target="cursor / proj-srv",
+                    status="pass",
+                    detail="ok",
+                )
+            ]
+        )
+
+    monkeypatch.setattr(cli, "run_doctor", fake_doctor)
+
+    res = runner.invoke(
+        app,
+        ["doctor", "--scope", "project", "--clients", "cursor", "--timeout", "2.5"],
+    )
+    assert res.exit_code == 0
+    assert captured == [
+        {
+            "target_clients": ["cursor"],
+            "scope": "project",
+            "handshake_timeout": 2.5,
+        }
+    ]
+
+    invalid_res = runner.invoke(app, ["doctor", "--scope", "invalid"])
+    assert invalid_res.exit_code != 0

@@ -1,3 +1,5 @@
+import inspect
+from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -151,9 +153,27 @@ def _render_doctor_report(report: DoctorReport) -> None:
         raise typer.Exit(code=1)
 
 
-def _run_verify(synced_clients: list[str], target_clients: list[str] | None) -> None:
+def _accepts_kwarg(fn: Callable[..., object], kwarg: str) -> bool:
     try:
-        report = run_doctor(target_clients=synced_clients or target_clients)
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return kwarg in params or any(
+        param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+    )
+
+
+def _run_verify(
+    synced_clients: list[str],
+    target_clients: list[str] | None,
+    scope: Literal["global", "project", "all"] = "all",
+) -> None:
+    clients_arg = synced_clients or target_clients
+    try:
+        if scope != "all" and _accepts_kwarg(run_doctor, "scope"):
+            report = run_doctor(target_clients=clients_arg, scope=scope)
+        else:
+            report = run_doctor(target_clients=clients_arg)
     except ValueError as exc:
         console.print(f"[red]Doctor verification failed: {exc}[/red]")
         raise typer.Exit(code=1) from exc
@@ -230,7 +250,7 @@ def _run_bundle_install(
             console.print(f"  - {note}")
 
     if verify:
-        _run_verify(result.synced_clients, target_clients)
+        _run_verify(result.synced_clients, target_clients, scope=scope)
 
 
 @app.callback()
@@ -404,7 +424,7 @@ def install(
         console.print(f"[yellow]Warning: {warning}[/yellow]")
 
     if verify:
-        _run_verify(result.synced_clients, target_clients)
+        _run_verify(result.synced_clients, target_clients, scope=scope)
 
 
 @app.command()
@@ -657,6 +677,10 @@ def doctor(
         str | None,
         typer.Option("--clients", help="Comma-separated clients to diagnose."),
     ] = None,
+    scope: Annotated[
+        Literal["global", "project", "all"],
+        typer.Option("--scope", help="Diagnostic scope (global, project, or all)."),
+    ] = "all",
     timeout: Annotated[
         float,
         typer.Option(
@@ -667,11 +691,19 @@ def doctor(
         ),
     ] = DEFAULT_HANDSHAKE_TIMEOUT_SECONDS,
 ) -> None:
+    parsed_clients = _parse_client_list(clients)
     try:
-        report = run_doctor(
-            target_clients=_parse_client_list(clients),
-            handshake_timeout=timeout,
-        )
+        if scope == "all":
+            report = run_doctor(
+                target_clients=parsed_clients,
+                handshake_timeout=timeout,
+            )
+        else:
+            report = run_doctor(
+                target_clients=parsed_clients,
+                scope=scope,
+                handshake_timeout=timeout,
+            )
     except ValueError as exc:
         console.print(f"[red]Doctor failed: {exc}[/red]")
         raise typer.Exit(code=1) from exc

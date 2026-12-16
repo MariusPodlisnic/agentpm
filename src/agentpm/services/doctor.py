@@ -3,17 +3,19 @@ import json
 import os
 import queue
 import shutil
+import socket
 import subprocess
 import threading
 import time
 from io import TextIOBase
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import httpx
+from pydantic import ValidationError
 
 from agentpm.adapters import ClientAdapter, ConfigFormatError, resolve_target_adapters
-from agentpm.models import DiagnosticCheck, DoctorReport, TransportType
+from agentpm.models import BundleLock, DiagnosticCheck, DoctorReport, TransportType
 from agentpm.services.validator import parse_skill_frontmatter, validate_plugin
 
 DEFAULT_HANDSHAKE_TIMEOUT_SECONDS: float = 5.0
@@ -190,6 +192,23 @@ def probe_http_endpoint(
     return False, f"Endpoint returned HTTP {response.status_code}"
 
 
+def probe_tcp_port(
+    host: str,
+    port: int,
+    timeout_seconds: float = 1.5,
+) -> tuple[bool, str]:
+    stripped_host = host.strip()
+    if not stripped_host:
+        return False, "Invalid TCP host"
+    if port < 1 or port > 65535:
+        return False, f"Invalid TCP port: {port}"
+    try:
+        with socket.create_connection((stripped_host, port), timeout=timeout_seconds):
+            return True, f"TCP port {stripped_host}:{port} reachable"
+    except OSError as exc:
+        return False, f"TCP port {stripped_host}:{port} unreachable: {exc}"
+
+
 def _diagnose_server(
     client_name: str,
     server_name: str,
@@ -340,18 +359,149 @@ def check_installed_skills(base_dir: Path) -> list[DiagnosticCheck]:
     return checks
 
 
+def _resolve_scoped_adapters(
+    target_clients: list[str] | None,
+    scope: Literal["global", "project", "all"],
+    project_dir: Path | None,
+) -> list[ClientAdapter]:
+    if scope == "global":
+        return resolve_target_adapters(target_clients, scope="global", project_dir=project_dir)
+    if scope == "project":
+        return resolve_target_adapters(target_clients, scope="project", project_dir=project_dir)
+
+    global_adapters = resolve_target_adapters(
+        target_clients,
+        scope="global",
+        project_dir=project_dir,
+    )
+    try:
+        project_adapters = resolve_target_adapters(
+            target_clients,
+            scope="project",
+            project_dir=project_dir,
+        )
+    except ValueError:
+        if target_clients is None:
+            raise
+        project_adapters = []
+
+    deduped: list[ClientAdapter] = []
+    seen_paths: set[Path] = set()
+    for adapter in [*global_adapters, *project_adapters]:
+        if adapter.config_path is not None:
+            resolved_path = adapter.config_path.resolve()
+            if resolved_path in seen_paths:
+                continue
+            seen_paths.add(resolved_path)
+        deduped.append(adapter)
+    return deduped
+
+
+def _resolve_scoped_base_dirs(
+    base_dir: Path | None,
+    scope: Literal["global", "project", "all"],
+    project_dir: Path | None,
+) -> list[Path]:
+    if base_dir is not None:
+        if scope == "all" and project_dir is not None:
+            candidates = [base_dir, project_dir / ".agentpm"]
+        else:
+            return [base_dir]
+    elif scope == "global":
+        candidates = [_default_base_dir()]
+    elif scope == "project":
+        root = project_dir if project_dir is not None else Path.cwd()
+        candidates = [root / ".agentpm"]
+    else:
+        root = project_dir if project_dir is not None else Path.cwd()
+        candidates = [_default_base_dir(), root / ".agentpm"]
+
+    deduped: list[Path] = []
+    seen: set[Path] = set()
+    for candidate in candidates:
+        resolved = candidate.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        deduped.append(candidate)
+    return deduped
+
+
+def _check_bundle_lock(base_dir: Path) -> list[DiagnosticCheck]:
+    lock_path = base_dir / "bundle-lock.json"
+    if not lock_path.is_file():
+        return []
+    try:
+        lock = BundleLock.model_validate_json(lock_path.read_text(encoding="utf-8"))
+    except (OSError, ValidationError, ValueError):
+        return []
+
+    checks: list[DiagnosticCheck] = []
+    for entry in lock.bundles.values():
+        if not entry.active:
+            continue
+        for prereq in entry.prerequisites:
+            found = check_executable_exists(prereq.command)
+            target = f"{entry.name} / {prereq.command}"
+            if found:
+                checks.append(
+                    DiagnosticCheck(
+                        category="Prerequisite",
+                        target=target,
+                        status="pass",
+                        detail=f"Executable '{prereq.command}' found",
+                    )
+                )
+            else:
+                hint = prereq.install_hint.strip()
+                detail = (
+                    f"Executable '{prereq.command}' not found ({hint})"
+                    if hint
+                    else f"Executable '{prereq.command}' not found"
+                )
+                checks.append(
+                    DiagnosticCheck(
+                        category="Prerequisite",
+                        target=target,
+                        status="fail" if prereq.required else "warn",
+                        detail=detail,
+                    )
+                )
+
+        for port_check in entry.port_checks:
+            reachable, detail = probe_tcp_port(port_check.host, port_check.port)
+            hint = port_check.hint.strip()
+            final_detail = detail if reachable or not hint else f"{detail} ({hint})"
+            checks.append(
+                DiagnosticCheck(
+                    category="Port Check",
+                    target=f"{entry.name} / {port_check.name}",
+                    status="pass" if reachable else "warn",
+                    detail=final_detail,
+                )
+            )
+    return checks
+
+
 def run_doctor(
     target_clients: list[str] | None = None,
     *,
     adapters: list[ClientAdapter] | None = None,
     base_dir: Path | None = None,
+    scope: Literal["global", "project", "all"] = "all",
+    project_dir: Path | None = None,
     handshake_timeout: float = DEFAULT_HANDSHAKE_TIMEOUT_SECONDS,
     http_client: httpx.Client | None = None,
 ) -> DoctorReport:
+    if scope not in ("global", "project", "all"):
+        raise ValueError(f"Unsupported doctor scope: '{scope}'")
+
     resolved_adapters = (
-        adapters if adapters is not None else resolve_target_adapters(target_clients)
+        adapters
+        if adapters is not None
+        else _resolve_scoped_adapters(target_clients, scope, project_dir)
     )
-    resolved_base_dir = base_dir if base_dir is not None else _default_base_dir()
+    resolved_base_dirs = _resolve_scoped_base_dirs(base_dir, scope, project_dir)
     owns_client = http_client is None
     client = (
         http_client
@@ -386,7 +536,9 @@ def run_doctor(
                     )
                 )
 
-        checks.extend(check_installed_skills(resolved_base_dir))
+        for scope_base_dir in resolved_base_dirs:
+            checks.extend(check_installed_skills(scope_base_dir))
+            checks.extend(_check_bundle_lock(scope_base_dir))
     finally:
         if owns_client:
             client.close()
@@ -400,5 +552,6 @@ __all__: list[str] = [
     "check_installed_skills",
     "probe_http_endpoint",
     "probe_stdio_server",
+    "probe_tcp_port",
     "run_doctor",
 ]
