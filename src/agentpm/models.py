@@ -5,6 +5,7 @@ from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
 TransportType = Literal["stdio", "streamable-http", "sse"]
 RegistryItemType = Literal["MCP", "Skill", "Plugin"]
+DiagnosticStatus = Literal["pass", "fail", "warn"]
 
 
 def _validate_non_blank(value: str, field_name: str) -> str:
@@ -223,6 +224,29 @@ class BundleSwitchResult(BaseModel):
     backups: dict[str, Path] = Field(default_factory=dict)
 
 
+class DiagnosticCheck(BaseModel):
+    category: str
+    target: str
+    status: DiagnosticStatus
+    detail: str
+
+
+class DoctorReport(BaseModel):
+    checks: list[DiagnosticCheck] = Field(default_factory=list)
+
+    @property
+    def has_failures(self) -> bool:
+        return any(check.status == "fail" for check in self.checks)
+
+    @property
+    def passed_count(self) -> int:
+        return sum(1 for check in self.checks if check.status == "pass")
+
+    @property
+    def failed_count(self) -> int:
+        return sum(1 for check in self.checks if check.status == "fail")
+
+
 __all__: list[str] = [
     "BundleInstallResult",
     "BundleLock",
@@ -231,6 +255,9 @@ __all__: list[str] = [
     "BundleMcpServer",
     "BundlePluginEntry",
     "BundleSwitchResult",
+    "DiagnosticCheck",
+    "DiagnosticStatus",
+    "DoctorReport",
     "InstallResult",
     "InstallState",
     "InstalledPluginRecord",
