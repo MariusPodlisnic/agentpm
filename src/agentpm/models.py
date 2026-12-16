@@ -4,7 +4,8 @@ from typing import Any, Literal, Self
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 TransportType = Literal["stdio", "streamable-http", "sse"]
-RegistryItemType = Literal["MCP", "Skill", "Plugin"]
+RegistryItemType = Literal["MCP", "Skill", "Plugin", "Bundle"]
+SearchItemFilter = Literal["all", "mcp", "skill", "plugin", "bundle"]
 DiagnosticStatus = Literal["pass", "fail", "warn"]
 InstallScope = Literal["global", "project"]
 
@@ -200,6 +201,7 @@ class RegistryEntry(BaseModel):
     tools: list[str] = Field(default_factory=list)
     required_env: list[str] = Field(default_factory=list)
     readme: str = ""
+    skill_path: str | None = None
 
 
 class SearchCacheEntry(BaseModel):
@@ -477,6 +479,7 @@ __all__: list[str] = [
     "RegistryItemType",
     "RollbackClientResult",
     "SearchCacheEntry",
+    "SearchItemFilter",
     "SearchResponse",
     "SkillFrontmatter",
     "TransportType",

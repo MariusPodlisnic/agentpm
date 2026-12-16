@@ -11,7 +11,13 @@ from agentpm.adapters import (
     resolve_target_adapters,
     resolve_target_adapters_with_warnings,
 )
-from agentpm.models import BundleManifest, DoctorReport, InstallScope, RollbackClientResult
+from agentpm.models import (
+    BundleManifest,
+    DoctorReport,
+    InstallScope,
+    RollbackClientResult,
+    SearchItemFilter,
+)
 from agentpm.services.bundles import (
     DEFAULT_BUNDLE_FILENAME,
     BundleError,
@@ -222,7 +228,7 @@ def validate(
 def search(
     query: Annotated[
         str,
-        typer.Argument(help="Search query for MCP servers, skills, and plugins."),
+        typer.Argument(help="Search query for MCP servers, skills, plugins, and bundles."),
     ],
     limit: Annotated[
         int,
@@ -232,8 +238,20 @@ def search(
         bool,
         typer.Option("--no-cache", help="Bypass the local GitHub search cache."),
     ] = False,
+    item_type: Annotated[
+        SearchItemFilter,
+        typer.Option(
+            "--type",
+            help="Filter results by type (all, mcp, skill, plugin, bundle).",
+        ),
+    ] = "all",
 ) -> None:
-    response = search_registry(query, limit=limit, bypass_cache=no_cache)
+    response = search_registry(
+        query,
+        limit=limit,
+        bypass_cache=no_cache,
+        item_type=item_type,
+    )
 
     if response.results:
         table = Table(title=f"Search Results: {response.query}")

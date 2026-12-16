@@ -1,7 +1,10 @@
 from pathlib import Path
+from typing import Any
 
 import httpx
+import pytest
 
+from agentpm.models import BundleManifest, BundleMcpServer, CuratedBundle
 from agentpm.services.registry import (
     DEFAULT_CACHE_TTL_SECONDS,
     GITHUB_REPO_SEARCH_URL,
@@ -343,8 +346,15 @@ def test_search_combines_sources_and_handles_partial_http_failure(tmp_path: Path
 
     response = service.search("filesystem")
 
-    assert len(response.results) == 1
-    assert response.results[0].name == "io.example/filesystem"
+    assert any(
+        entry.name == "io.example/filesystem" and entry.item_type == "MCP"
+        for entry in response.results
+    )
+    assert any(
+        entry.name == "starter-mcp" and entry.item_type == "Bundle"
+        for entry in response.results
+    )
+    assert not any(entry.source == "GitHub" for entry in response.results)
     assert len(response.warnings) == 1
     assert "GitHub" in response.warnings[0]
 
@@ -535,3 +545,343 @@ def test_get_mcp_server_detail_parses_mixed_arguments_and_remotes(tmp_path: Path
     assert detail.remotes[0].transport == "streamable-http"
     assert detail.remotes[0].url == "https://mcp.example.com/v1"
     assert detail.remotes[0].headers == {"Authorization": "${Authorization}", "X-Env": "prod"}
+
+
+def test_search_indexes_individual_skill_md_and_filters_by_type(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.startswith(GITHUB_REPO_SEARCH_URL):
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "full_name": "acme/dev-skills",
+                            "description": "Developer skills",
+                            "html_url": "https://github.com/acme/dev-skills",
+                            "topics": ["agent-skills"],
+                        }
+                    ]
+                },
+            )
+        if url == "https://api.github.com/repos/acme/dev-skills/git/trees/HEAD?recursive=1":
+            return httpx.Response(
+                200,
+                json={"tree": [{"path": "skills/shader-debug/SKILL.md", "type": "blob"}]},
+            )
+        if url == "https://raw.githubusercontent.com/acme/dev-skills/HEAD/skills/shader-debug/SKILL.md":
+            return httpx.Response(
+                200,
+                text="---\nname: shader-debug\ndescription: Debugs GLSL and HLSL shaders.\n---\n",
+            )
+        return httpx.Response(200, json={"servers": []})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    service = RegistryService(client=client, cache_dir=tmp_path / "cache")
+
+    resp = service.search("shader", item_type="skill")
+    assert len(resp.results) == 1
+    assert resp.results[0].name == "acme/dev-skills:shader-debug"
+    assert resp.results[0].item_type == "Skill"
+    assert resp.results[0].skill_path == "skills/shader-debug/SKILL.md"
+
+    plugin_resp = service.search("shader", item_type="plugin")
+    assert plugin_resp.results == []
+
+
+def test_search_degrades_gracefully_on_github_tree_rate_limit(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.startswith(GITHUB_REPO_SEARCH_URL):
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "full_name": "acme/dev-skills",
+                            "description": "Skills repo",
+                            "html_url": "https://github.com/acme/dev-skills",
+                            "topics": ["agent-skills"],
+                        }
+                    ]
+                },
+            )
+        if "/git/trees/" in url:
+            return httpx.Response(403, json={"message": "API rate limit exceeded"})
+        return httpx.Response(200, json={"servers": []})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    service = RegistryService(client=client, cache_dir=tmp_path / "cache")
+
+    resp = service.search("skills", item_type="all")
+    assert any(e.name == "acme/dev-skills" for e in resp.results)
+    assert any("rate limit" in w.lower() or "403" in w for w in resp.warnings)
+
+
+def test_search_github_tree_and_skill_cache_and_cap_of_10(tmp_path: Path) -> None:
+    clock = FakeClock(initial=3000.0)
+    tree_calls = 0
+    raw_calls: list[str] = []
+
+    tree_entries = [
+        {"path": f"skills/skill-{idx:02d}/SKILL.md", "type": "blob"}
+        for idx in range(14)
+    ]
+    tree_entries.append({"path": "skills/shader-target/SKILL.md", "type": "blob"})
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal tree_calls
+        url = str(request.url)
+        if url.startswith(GITHUB_REPO_SEARCH_URL):
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "full_name": "acme/many-skills",
+                            "description": "Large skill collection",
+                            "html_url": "https://github.com/acme/many-skills",
+                            "topics": ["agent-skills"],
+                        }
+                    ]
+                },
+            )
+        if url == "https://api.github.com/repos/acme/many-skills/git/trees/HEAD?recursive=1":
+            tree_calls += 1
+            return httpx.Response(200, json={"tree": tree_entries})
+        if url.startswith("https://raw.githubusercontent.com/acme/many-skills/HEAD/"):
+            raw_calls.append(url)
+            skill_slug = url.rsplit("/", 2)[-2]
+            return httpx.Response(
+                200,
+                text=f"---\nname: {skill_slug}\ndescription: Helper {skill_slug}.\n---\n",
+            )
+        return httpx.Response(200, json={"servers": []})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    service = RegistryService(client=client, cache_dir=tmp_path / "cache", clock=clock)
+
+    first = service.search("shader", item_type="skill")
+    assert tree_calls == 1
+    assert len(raw_calls) <= 10
+    assert any(e.name == "acme/many-skills:shader-target" for e in first.results)
+
+    clock.advance(DEFAULT_CACHE_TTL_SECONDS - 10.0)
+    second = service.search("shader", item_type="skill")
+    assert tree_calls == 1
+    assert len(raw_calls) <= 10
+    assert [e.name for e in second.results] == [e.name for e in first.results]
+
+    clock.advance(20.0)
+    third = service.search("shader", item_type="skill")
+    assert tree_calls == 2
+    assert any(e.name == "acme/many-skills:shader-target" for e in third.results)
+
+    service.search("shader", item_type="skill", bypass_cache=True)
+    assert tree_calls == 3
+
+
+def test_search_skips_invalid_skill_md_frontmatter(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.startswith(GITHUB_REPO_SEARCH_URL):
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "full_name": "acme/mixed-skills",
+                            "description": "Mixed skills",
+                            "html_url": "https://github.com/acme/mixed-skills",
+                            "topics": ["agent-skills"],
+                        }
+                    ]
+                },
+            )
+        if url == "https://api.github.com/repos/acme/mixed-skills/git/trees/HEAD?recursive=1":
+            return httpx.Response(
+                200,
+                json={
+                    "tree": [
+                        {"path": "skills/broken/SKILL.md", "type": "blob"},
+                        {"path": "skills/valid-shader/SKILL.md", "type": "blob"},
+                    ]
+                },
+            )
+        if url.endswith("skills/broken/SKILL.md"):
+            return httpx.Response(200, text="not valid frontmatter")
+        if url.endswith("skills/valid-shader/SKILL.md"):
+            return httpx.Response(
+                200,
+                text="---\nname: valid-shader\ndescription: Valid shader skill.\n---\n",
+            )
+        return httpx.Response(200, json={"servers": []})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    service = RegistryService(client=client, cache_dir=tmp_path / "cache")
+
+    resp = service.search("shader", item_type="skill")
+    assert len(resp.results) == 1
+    assert resp.results[0].name == "acme/mixed-skills:valid-shader"
+    assert resp.warnings == []
+
+
+def test_search_includes_curated_bundles_and_filters_by_type(tmp_path: Path) -> None:
+    custom_bundle = CuratedBundle(
+        source="shader-pack",
+        manifest=BundleManifest(
+            name="shader-pack",
+            version="1.0.0",
+            description="Graphics debugging toolkit.",
+            skills=["shader-debug"],
+            mcp_servers={
+                "renderdoc": BundleMcpServer(
+                    name="renderdoc",
+                    transport="stdio",
+                    command="uvx",
+                    args=["renderdoc-mcp"],
+                )
+            },
+        ),
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.startswith(MCP_REGISTRY_URL):
+            return httpx.Response(
+                200,
+                json={
+                    "servers": [
+                        {
+                            "server": {
+                                "name": "io.example/filesystem",
+                                "description": "Filesystem MCP.",
+                                "packages": [{"transport": {"type": "stdio"}}],
+                            },
+                            "_meta": {
+                                "io.modelcontextprotocol.registry/official": {
+                                    "status": "active",
+                                    "isLatest": True,
+                                }
+                            },
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, json={"items": []})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+
+    packaged_service = RegistryService(client=client, cache_dir=tmp_path / "cache-packaged")
+    bundle_resp = packaged_service.search("filesystem", item_type="bundle")
+    assert len(bundle_resp.results) == 1
+    assert bundle_resp.results[0].name == "starter-mcp"
+    assert bundle_resp.results[0].item_type == "Bundle"
+    assert bundle_resp.results[0].url is None
+
+    mcp_resp = packaged_service.search("filesystem", item_type="mcp")
+    assert len(mcp_resp.results) == 1
+    assert mcp_resp.results[0].name == "io.example/filesystem"
+    assert mcp_resp.results[0].item_type == "MCP"
+
+    custom_service = RegistryService(
+        client=client,
+        cache_dir=tmp_path / "cache-custom",
+        curated_bundles_fn=lambda: ([custom_bundle], []),
+    )
+    skill_bundle_resp = custom_service.search("shader-debug", item_type="bundle")
+    assert len(skill_bundle_resp.results) == 1
+    assert skill_bundle_resp.results[0].name == "shader-pack"
+
+    invalid_search: Any = custom_service.search
+    with pytest.raises(ValueError, match="Unsupported item type"):
+        invalid_search("shader", item_type="unknown")
+
+
+def test_search_plugin_repo_with_skill_filters_by_type_and_matches_repo_name(
+    tmp_path: Path,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.startswith(GITHUB_REPO_SEARCH_URL):
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "full_name": "acme/graphics-pack",
+                            "description": "Graphics plugin",
+                            "html_url": "https://github.com/acme/graphics-pack",
+                            "topics": ["agent-plugin"],
+                        }
+                    ]
+                },
+            )
+        if url == "https://api.github.com/repos/acme/graphics-pack/git/trees/HEAD?recursive=1":
+            return httpx.Response(
+                200,
+                json={"tree": [{"path": "skills/mesh-check/SKILL.md", "type": "blob"}]},
+            )
+        if url == "https://raw.githubusercontent.com/acme/graphics-pack/HEAD/skills/mesh-check/SKILL.md":
+            return httpx.Response(
+                200,
+                text="---\nname: mesh-check\ndescription: Validates 3D meshes.\n---\n",
+            )
+        return httpx.Response(200, json={"servers": []})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    service = RegistryService(
+        client=client,
+        cache_dir=tmp_path / "cache",
+        curated_bundles_fn=lambda: ([], []),
+    )
+
+    all_resp = service.search("graphics-pack", item_type="all")
+    assert [(e.name, e.item_type) for e in all_resp.results] == [
+        ("acme/graphics-pack", "Plugin"),
+        ("acme/graphics-pack:mesh-check", "Skill"),
+    ]
+
+    skill_resp = service.search("graphics-pack", item_type="skill")
+    assert [(e.name, e.item_type) for e in skill_resp.results] == [
+        ("acme/graphics-pack:mesh-check", "Skill"),
+    ]
+
+    plugin_resp = service.search("graphics-pack", item_type="plugin")
+    assert [(e.name, e.item_type) for e in plugin_resp.results] == [
+        ("acme/graphics-pack", "Plugin"),
+    ]
+
+
+def test_search_raw_skill_rate_limit_degrades_gracefully(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.startswith(GITHUB_REPO_SEARCH_URL):
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "full_name": "acme/dev-skills",
+                            "description": "Skills repo",
+                            "html_url": "https://github.com/acme/dev-skills",
+                            "topics": ["agent-skills"],
+                        }
+                    ]
+                },
+            )
+        if url == "https://api.github.com/repos/acme/dev-skills/git/trees/HEAD?recursive=1":
+            return httpx.Response(
+                200,
+                json={"tree": [{"path": "skills/shader-debug/SKILL.md", "type": "blob"}]},
+            )
+        if url.startswith("https://raw.githubusercontent.com/"):
+            return httpx.Response(429, json={"message": "Too many requests"})
+        return httpx.Response(200, json={"servers": []})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    service = RegistryService(client=client, cache_dir=tmp_path / "cache")
+
+    resp = service.search("skills", item_type="all")
+    assert any(e.name == "acme/dev-skills" for e in resp.results)
+    assert any("429" in w and "rate limit" in w.lower() for w in resp.warnings)

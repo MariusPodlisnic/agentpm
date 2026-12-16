@@ -91,10 +91,16 @@ def test_cli_search_renders_results_table(monkeypatch: pytest.MonkeyPatch) -> No
         ],
     )
 
-    def fake_search(query: str, limit: int = 20, bypass_cache: bool = False) -> SearchResponse:
+    def fake_search(
+        query: str,
+        limit: int = 20,
+        bypass_cache: bool = False,
+        item_type: str = "all",
+    ) -> SearchResponse:
         assert query == "filesystem"
         assert limit == 20
         assert bypass_cache is False
+        assert item_type == "all"
         return mock_response
 
     monkeypatch.setattr(cli, "search_registry", fake_search)
@@ -115,13 +121,67 @@ def test_cli_search_handles_empty_results(monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setattr(
         cli,
         "search_registry",
-        lambda query, limit=20, bypass_cache=False: SearchResponse(query=query),
+        lambda query, limit=20, bypass_cache=False, item_type="all": SearchResponse(query=query),
     )
 
     result = runner.invoke(app, ["search", "nonexistent-pkg"])
 
     assert result.exit_code == 0
     assert "No results found" in result.output
+
+
+def test_cli_search_forwards_type_filter(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured_types: list[str] = []
+
+    def fake_search(
+        query: str,
+        limit: int = 20,
+        bypass_cache: bool = False,
+        item_type: str = "all",
+    ) -> SearchResponse:
+        _ = (limit, bypass_cache)
+        captured_types.append(item_type)
+        if item_type == "skill":
+            return SearchResponse(
+                query=query,
+                results=[
+                    RegistryEntry(
+                        name="acme/dev-skills:shader-debug",
+                        item_type="Skill",
+                        transport="n/a",
+                        source="GitHub",
+                        skill_path="skills/shader-debug/SKILL.md",
+                    )
+                ],
+            )
+        return SearchResponse(
+            query=query,
+            results=[
+                RegistryEntry(
+                    name="starter-mcp",
+                    item_type="Bundle",
+                    transport="n/a",
+                    source="Curated Bundles",
+                )
+            ],
+        )
+
+    monkeypatch.setattr(cli, "search_registry", fake_search)
+
+    skill_res = runner.invoke(app, ["search", "shader", "--type", "skill"])
+    assert skill_res.exit_code == 0
+    assert "acme/dev-skills:shader-debug" in skill_res.output
+    assert "Skill" in skill_res.output
+
+    bundle_res = runner.invoke(app, ["search", "starter", "--type", "bundle"])
+    assert bundle_res.exit_code == 0
+    assert "starter-mcp" in bundle_res.output
+    assert "Bundle" in bundle_res.output
+
+    assert captured_types == ["skill", "bundle"]
+
+    invalid_res = runner.invoke(app, ["search", "shader", "--type", "invalid"])
+    assert invalid_res.exit_code != 0
 
 
 def test_cli_install_parses_to_clients_and_renders_summary(
