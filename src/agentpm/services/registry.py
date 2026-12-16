@@ -4,6 +4,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 from pydantic import ValidationError
@@ -72,6 +73,40 @@ def _extract_repository_url(server_data: dict[str, Any]) -> str | None:
         if isinstance(url, str) and url.strip():
             return url
     return None
+
+
+def _extract_required_env(server_data: dict[str, Any]) -> list[str]:
+    env_names: list[str] = []
+    raw_packages = server_data.get("packages")
+    if isinstance(raw_packages, list):
+        for package in raw_packages:
+            if not isinstance(package, dict):
+                continue
+            env_vars = package.get("environmentVariables")
+            if not isinstance(env_vars, list):
+                continue
+            for env_var in env_vars:
+                if not isinstance(env_var, dict):
+                    continue
+                name = env_var.get("name")
+                if isinstance(name, str) and name.strip() and name not in env_names:
+                    env_names.append(name.strip())
+    return env_names
+
+
+def _extract_tools(server_data: dict[str, Any]) -> list[str]:
+    raw_tools = server_data.get("tools")
+    if not isinstance(raw_tools, list):
+        return []
+    tools: list[str] = []
+    for item in raw_tools:
+        if isinstance(item, str) and item.strip():
+            tools.append(item.strip())
+        elif isinstance(item, dict):
+            name = item.get("name")
+            if isinstance(name, str) and name.strip():
+                tools.append(name.strip())
+    return tools
 
 
 def _classify_github_repo(topics: list[str]) -> RegistryItemType:
@@ -185,6 +220,8 @@ class RegistryService:
                 description=description if isinstance(description, str) else "",
                 url=_extract_repository_url(server_data),
                 version=version if isinstance(version, str) else None,
+                tools=_extract_tools(server_data),
+                required_env=_extract_required_env(server_data),
             )
 
             existing = deduped.get(name)
@@ -289,11 +326,52 @@ def search_registry(
         return service.search(query, limit=limit, bypass_cache=bypass_cache)
 
 
+def fetch_entry_readme(
+    entry: RegistryEntry,
+    client: httpx.Client | None = None,
+) -> str:
+    if entry.readme.strip():
+        return entry.readme
+    fallback = entry.description or "No README available."
+    if not entry.url:
+        return fallback
+
+    parsed = urlparse(entry.url)
+    if parsed.netloc not in ("github.com", "www.github.com"):
+        return fallback
+
+    parts = [part for part in parsed.path.strip("/").split("/") if part]
+    if len(parts) < 2:
+        return fallback
+
+    owner, repo = parts[0], parts[1].removesuffix(".git")
+    owns_client = client is None
+    http_client = (
+        client
+        if client is not None
+        else httpx.Client(timeout=DEFAULT_HTTP_TIMEOUT_SECONDS, follow_redirects=True)
+    )
+    try:
+        for branch in ("main", "master"):
+            raw_url = f"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/README.md"
+            try:
+                resp = http_client.get(raw_url, headers={"User-Agent": "agentpm"})
+                if resp.status_code == 200 and resp.text.strip():
+                    return resp.text[:4000]
+            except httpx.HTTPError:
+                return fallback
+    finally:
+        if owns_client:
+            http_client.close()
+    return fallback
+
+
 __all__: list[str] = [
     "DEFAULT_CACHE_TTL_SECONDS",
     "GITHUB_REPO_SEARCH_URL",
     "MCP_REGISTRY_URL",
     "OFFICIAL_REGISTRY_META_KEY",
     "RegistryService",
+    "fetch_entry_readme",
     "search_registry",
 ]

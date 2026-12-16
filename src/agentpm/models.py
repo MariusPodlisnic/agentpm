@@ -118,6 +118,9 @@ class RegistryEntry(BaseModel):
     description: str = ""
     url: str | None = None
     version: str | None = None
+    tools: list[str] = Field(default_factory=list)
+    required_env: list[str] = Field(default_factory=list)
+    readme: str = ""
 
 
 class SearchCacheEntry(BaseModel):
@@ -224,6 +227,11 @@ class BundleSwitchResult(BaseModel):
     backups: dict[str, Path] = Field(default_factory=dict)
 
 
+class CuratedBundle(BaseModel):
+    source: str
+    manifest: BundleManifest
+
+
 class DiagnosticCheck(BaseModel):
     category: str
     target: str
@@ -255,6 +263,7 @@ __all__: list[str] = [
     "BundleMcpServer",
     "BundlePluginEntry",
     "BundleSwitchResult",
+    "CuratedBundle",
     "DiagnosticCheck",
     "DiagnosticStatus",
     "DoctorReport",

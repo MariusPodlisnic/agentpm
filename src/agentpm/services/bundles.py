@@ -18,6 +18,7 @@ from agentpm.models import (
     BundleMcpServer,
     BundlePluginEntry,
     BundleSwitchResult,
+    CuratedBundle,
     TransportType,
 )
 from agentpm.services.installer import (
@@ -30,6 +31,7 @@ PreviewCallback = Callable[[BundleManifest], None]
 ConfirmCallback = Callable[[BundleManifest], bool]
 
 DEFAULT_BUNDLE_FILENAME: str = "agentpm-bundle.json"
+DEFAULT_CURATED_BUNDLES_REPO: str = "MariusPodlisnic/agentpm"
 DEFAULT_HTTP_TIMEOUT_SECONDS: float = 10.0
 
 _SECRET_KEY_TOKENS: tuple[str, ...] = ("KEY", "TOKEN", "SECRET", "PASSWORD", "AUTH")
@@ -649,12 +651,91 @@ def list_bundles(base_dir: Path | None = None) -> BundleLock:
     return _read_bundle_lock(base_dir)
 
 
+def _default_local_bundles_dir() -> Path:
+    return Path.cwd() / "bundles"
+
+
+def load_curated_bundles(
+    repo: str = DEFAULT_CURATED_BUNDLES_REPO,
+    local_bundles_dir: Path | None = None,
+    client: httpx.Client | None = None,
+) -> tuple[list[CuratedBundle], list[str]]:
+    bundles: list[CuratedBundle] = []
+    warnings: list[str] = []
+
+    resolved_local = (
+        local_bundles_dir if local_bundles_dir is not None else _default_local_bundles_dir()
+    )
+    if resolved_local.is_dir():
+        for bundle_file in sorted(resolved_local.glob("*.json")):
+            try:
+                manifest = BundleManifest.model_validate_json(
+                    bundle_file.read_text(encoding="utf-8")
+                )
+                bundles.append(CuratedBundle(source=str(bundle_file), manifest=manifest))
+            except (OSError, ValidationError) as exc:
+                warnings.append(f"Skipped invalid local bundle '{bundle_file.name}': {exc}")
+        if bundles:
+            return bundles, warnings
+
+    owns_client = client is None
+    http_client = (
+        client
+        if client is not None
+        else httpx.Client(timeout=DEFAULT_HTTP_TIMEOUT_SECONDS, follow_redirects=True)
+    )
+    headers: dict[str, str] = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "agentpm",
+    }
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    try:
+        contents_url = f"https://api.github.com/repos/{repo}/contents/bundles"
+        response = http_client.get(contents_url, headers=headers)
+        if response.status_code == 404:
+            return bundles, warnings
+        response.raise_for_status()
+        payload: object = response.json()
+        if not isinstance(payload, list):
+            return bundles, warnings
+
+        for item in payload:
+            if not isinstance(item, dict):
+                continue
+            file_name = item.get("name")
+            download_url = item.get("download_url")
+            if (
+                not isinstance(file_name, str)
+                or not file_name.endswith(".json")
+                or not isinstance(download_url, str)
+            ):
+                continue
+            try:
+                raw_resp = http_client.get(download_url, headers={"User-Agent": "agentpm"})
+                raw_resp.raise_for_status()
+                manifest = BundleManifest.model_validate_json(raw_resp.text)
+                bundles.append(CuratedBundle(source=download_url, manifest=manifest))
+            except (httpx.HTTPError, ValidationError) as exc:
+                warnings.append(f"Failed to load curated bundle '{file_name}': {exc}")
+    except httpx.HTTPError as exc:
+        warnings.append(f"Unable to fetch curated bundles from GitHub: {exc}")
+    finally:
+        if owns_client:
+            http_client.close()
+
+    return bundles, warnings
+
+
 __all__: list[str] = [
     "BundleError",
     "BundleNotFoundError",
     "BundleSecurityError",
     "ConfirmCallback",
     "DEFAULT_BUNDLE_FILENAME",
+    "DEFAULT_CURATED_BUNDLES_REPO",
     "PreviewCallback",
     "activate_bundle",
     "deactivate_bundle",
@@ -663,5 +744,6 @@ __all__: list[str] = [
     "install_bundle",
     "is_secret_env_key",
     "list_bundles",
+    "load_curated_bundles",
     "sanitize_portable_string",
 ]
