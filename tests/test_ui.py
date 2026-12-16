@@ -1,0 +1,299 @@
+import asyncio
+import json
+from pathlib import Path
+
+import httpx
+from textual.widgets import Checkbox, DataTable, Input, ListView, Static, TabbedContent
+
+from agentpm.models import (
+    BundleInstallResult,
+    BundleManifest,
+    BundleMcpServer,
+    CuratedBundle,
+    DiagnosticCheck,
+    DoctorReport,
+    InstallResult,
+    RegistryEntry,
+    SearchResponse,
+)
+from agentpm.services.bundles import load_curated_bundles
+from agentpm.ui.app import AgentPmApp, DoctorModal, InstallModal
+
+
+def test_tui_renders_search_results_and_preview_pane() -> None:
+    entry = RegistryEntry(
+        name="io.example/filesystem",
+        item_type="MCP",
+        transport="stdio",
+        source="MCP Registry",
+        description="Local filesystem server.",
+        url="https://github.com/example/filesystem",
+        tools=["read_file", "write_file"],
+        required_env=["ALLOWED_DIR"],
+        readme="# Filesystem MCP\nProvides safe file access.",
+    )
+
+    def fake_search(query: str, limit: int = 20, bypass_cache: bool = False) -> SearchResponse:
+        _ = (limit, bypass_cache)
+        if "file" in query.lower() or not query:
+            return SearchResponse(query=query, results=[entry])
+        return SearchResponse(query=query, results=[])
+
+    async def run() -> None:
+        app = AgentPmApp(
+            search_fn=fake_search,
+            preview_fn=lambda item: item.readme or item.description,
+            load_bundles_fn=lambda: ([], []),
+            detected_clients_fn=lambda: ["cursor"],
+        )
+        async with app.run_test() as pilot:
+            search_input = app.query_one("#search-input", Input)
+            search_input.value = "filesystem"
+            await pilot.press("enter")
+            await pilot.pause()
+
+            results_list = app.query_one("#results-list", ListView)
+            assert len(results_list.children) == 1
+
+            preview_text = str(app.query_one("#preview-content", Static).render())
+            assert "io.example/filesystem" in preview_text
+            assert "stdio" in preview_text
+            assert "ALLOWED_DIR" in preview_text
+            assert "read_file" in preview_text
+            assert "Filesystem MCP" in preview_text
+
+    asyncio.run(run())
+
+
+def test_tui_handles_offline_and_rate_limit_without_crashing() -> None:
+    def offline_search(query: str, limit: int = 20, bypass_cache: bool = False) -> SearchResponse:
+        _ = (limit, bypass_cache)
+        return SearchResponse(
+            query=query,
+            results=[],
+            warnings=["GitHub search query failed: HTTP 403 rate limit exceeded"],
+        )
+
+    async def run() -> None:
+        app = AgentPmApp(
+            search_fn=offline_search,
+            preview_fn=lambda item: item.description,
+            load_bundles_fn=lambda: ([], ["Offline: unable to fetch curated bundles"]),
+            detected_clients_fn=lambda: [],
+        )
+        async with app.run_test() as pilot:
+            search_input = app.query_one("#search-input", Input)
+            search_input.value = "postgres"
+            await pilot.press("enter")
+            await pilot.pause()
+
+            status_text = str(app.query_one("#status-bar", Static).render())
+            assert "rate limit" in status_text.lower() or "warning" in status_text.lower()
+
+    asyncio.run(run())
+
+
+def test_tui_install_doctor_and_refresh_keybindings(tmp_path: Path) -> None:
+    search_calls: list[tuple[str, bool]] = []
+    install_calls: list[tuple[str, list[str]]] = []
+
+    entry = RegistryEntry(
+        name="acme/demo-plugin",
+        item_type="Plugin",
+        transport="stdio",
+        source="GitHub",
+        description="Demo plugin.",
+        url="https://github.com/acme/demo-plugin",
+    )
+
+    def fake_search(query: str, limit: int = 20, bypass_cache: bool = False) -> SearchResponse:
+        _ = limit
+        search_calls.append((query, bypass_cache))
+        return SearchResponse(query=query, results=[entry])
+
+    def fake_install(
+        source: str,
+        target_clients: list[str] | None = None,
+        secret_prompt: object = None,
+    ) -> InstallResult:
+        _ = secret_prompt
+        clients = target_clients or []
+        install_calls.append((source, clients))
+        return InstallResult(
+            name="demo-plugin",
+            install_path=tmp_path / "plugins" / "demo-plugin",
+            data_path=tmp_path / "data" / "demo-plugin",
+            synced_servers=["demo"],
+            synced_clients=clients,
+        )
+
+    def fake_doctor() -> DoctorReport:
+        return DoctorReport(
+            checks=[
+                DiagnosticCheck(
+                    category="MCP Server",
+                    target="cursor / demo",
+                    status="pass",
+                    detail="stdio initialize handshake succeeded",
+                )
+            ]
+        )
+
+    async def run() -> None:
+        app = AgentPmApp(
+            search_fn=fake_search,
+            preview_fn=lambda item: item.description,
+            doctor_fn=fake_doctor,
+            load_bundles_fn=lambda: ([], []),
+            install_fn=fake_install,
+            detected_clients_fn=lambda: ["cursor", "antigravity"],
+        )
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            app.query_one("#results-list", ListView).focus()
+            await pilot.pause()
+
+            await pilot.press("r")
+            await pilot.pause()
+            assert any(bypass for _, bypass in search_calls)
+
+            await pilot.press("d")
+            await pilot.pause()
+            assert isinstance(app.screen, DoctorModal)
+            table = app.screen.query_one("#doctor-table", DataTable)
+            assert table.row_count == 1
+            await pilot.press("escape")
+            await pilot.pause()
+
+            await pilot.press("i")
+            await pilot.pause()
+            assert isinstance(app.screen, InstallModal)
+            assert app.screen.query_one("#client-cursor", Checkbox).value is True
+            assert app.screen.query_one("#client-claude", Checkbox).value is False
+            assert app.screen.query_one("#client-antigravity", Checkbox).value is True
+
+            await pilot.click("#confirm-install")
+            await pilot.pause()
+            assert install_calls == [
+                ("https://github.com/acme/demo-plugin", ["cursor", "antigravity"])
+            ]
+
+    asyncio.run(run())
+
+
+def test_tui_bundles_tab_displays_curated_bundles_and_installs_with_i() -> None:
+    installed_bundles: list[tuple[str, list[str]]] = []
+    curated = CuratedBundle(
+        source="bundles/starter-mcp.json",
+        manifest=BundleManifest(
+            name="starter-mcp",
+            version="1.0.0",
+            description="Curated starter bundle.",
+            mcp_servers={
+                "filesystem": BundleMcpServer(
+                    name="filesystem",
+                    transport="stdio",
+                    command="npx",
+                    args=["-y", "@modelcontextprotocol/server-filesystem"],
+                    required_env=["WORKSPACE_TOKEN"],
+                )
+            },
+            required_env=["WORKSPACE_TOKEN"],
+        ),
+    )
+
+    def fake_install_bundle(
+        source: str,
+        target_clients: list[str] | None = None,
+        secret_prompt: object = None,
+    ) -> BundleInstallResult:
+        _ = secret_prompt
+        clients = target_clients or []
+        installed_bundles.append((source, clients))
+        return BundleInstallResult(
+            name="starter-mcp",
+            synced_servers=["filesystem"],
+            synced_clients=clients,
+        )
+
+    def empty_search(query: str, limit: int = 20, bypass_cache: bool = False) -> SearchResponse:
+        _ = (limit, bypass_cache)
+        return SearchResponse(query=query)
+
+    async def run() -> None:
+        app = AgentPmApp(
+            search_fn=empty_search,
+            load_bundles_fn=lambda: ([curated], []),
+            install_bundle_fn=fake_install_bundle,
+            detected_clients_fn=lambda: ["cursor"],
+        )
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            tabs = app.query_one("#main-tabs", TabbedContent)
+            tabs.active = "bundles-tab"
+            await pilot.pause()
+
+            bundles_list = app.query_one("#bundles-list", ListView)
+            assert len(bundles_list.children) == 1
+            bundles_list.focus()
+            await pilot.pause()
+
+            preview = str(app.query_one("#bundle-preview-content", Static).render())
+            assert "starter-mcp" in preview
+            assert "WORKSPACE_TOKEN" in preview
+
+            await pilot.press("i")
+            await pilot.pause()
+            assert isinstance(app.screen, InstallModal)
+            secret_input = app.screen.query_one("#env-WORKSPACE_TOKEN", Input)
+            secret_input.value = "test-secret"
+            await pilot.click("#confirm-install")
+            await pilot.pause()
+
+            assert installed_bundles == [("bundles/starter-mcp.json", ["cursor"])]
+
+    asyncio.run(run())
+
+
+def test_load_curated_bundles_local_and_github_fallback(tmp_path: Path) -> None:
+    bundles_dir = tmp_path / "bundles"
+    bundles_dir.mkdir()
+    sample = {
+        "name": "local-starter",
+        "version": "1.0.0",
+        "description": "Local curated bundle.",
+        "mcp_servers": {},
+        "required_env": [],
+    }
+    (bundles_dir / "local-starter.json").write_text(json.dumps(sample), encoding="utf-8")
+
+    local_bundles, local_warnings = load_curated_bundles(local_bundles_dir=bundles_dir)
+    assert len(local_bundles) == 1
+    assert local_bundles[0].manifest.name == "local-starter"
+    assert local_warnings == []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.endswith("/contents/bundles"):
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "name": "starter.json",
+                        "download_url": "https://raw.githubusercontent.com/acme/repo/main/bundles/starter.json",
+                    }
+                ],
+            )
+        if url.endswith("/bundles/starter.json"):
+            return httpx.Response(200, json=sample)
+        return httpx.Response(404)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    remote_bundles, remote_warnings = load_curated_bundles(
+        repo="acme/repo",
+        local_bundles_dir=tmp_path / "nonexistent",
+        client=client,
+    )
+    assert len(remote_bundles) == 1
+    assert remote_bundles[0].manifest.name == "local-starter"
+    assert remote_warnings == []
