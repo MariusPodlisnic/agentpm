@@ -885,3 +885,85 @@ def test_search_raw_skill_rate_limit_degrades_gracefully(tmp_path: Path) -> None
     resp = service.search("skills", item_type="all")
     assert any(e.name == "acme/dev-skills" for e in resp.results)
     assert any("429" in w and "rate limit" in w.lower() for w in resp.warnings)
+
+
+def test_search_stops_github_tree_requests_once_skill_budget_exhausted(
+    tmp_path: Path,
+) -> None:
+    tree_urls: list[str] = []
+    raw_urls: list[str] = []
+
+    repo_one_tree = [{"path": "skills/shader-00/SKILL.md", "type": "blob"}] + [
+        {"path": f"skills/extra-{idx:02d}/SKILL.md", "type": "blob"}
+        for idx in range(1, 12)
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.startswith(GITHUB_REPO_SEARCH_URL):
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "full_name": "acme/repo-one",
+                            "description": "First skills repo",
+                            "html_url": "https://github.com/acme/repo-one",
+                            "topics": ["agent-skills"],
+                        },
+                        {
+                            "full_name": "acme/repo-two",
+                            "description": "Second skills repo",
+                            "html_url": "https://github.com/acme/repo-two",
+                            "topics": ["agent-skills"],
+                        },
+                        {
+                            "full_name": "acme/repo-three",
+                            "description": "Third plugin repo",
+                            "html_url": "https://github.com/acme/repo-three",
+                            "topics": ["agent-plugin"],
+                        },
+                    ]
+                },
+            )
+        if "/git/trees/" in url:
+            tree_urls.append(url)
+            if "acme/repo-one" in url:
+                return httpx.Response(200, json={"tree": repo_one_tree})
+            return httpx.Response(403, json={"message": "API rate limit exceeded"})
+        if url.startswith("https://raw.githubusercontent.com/acme/repo-one/HEAD/"):
+            raw_urls.append(url)
+            slug = url.rsplit("/", 2)[-2]
+            return httpx.Response(
+                200,
+                text=f"---\nname: {slug}\ndescription: Skill {slug}.\n---\n",
+            )
+        return httpx.Response(200, json={"servers": []})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    service = RegistryService(
+        client=client,
+        cache_dir=tmp_path / "cache",
+        curated_bundles_fn=lambda: ([], []),
+    )
+
+    resp = service.search("shader", item_type="all")
+    assert tree_urls == [
+        "https://api.github.com/repos/acme/repo-one/git/trees/HEAD?recursive=1"
+    ]
+    assert len(raw_urls) == 10
+    assert resp.warnings == []
+    names = [entry.name for entry in resp.results]
+    assert "acme/repo-one:shader-00" in names
+    assert "acme/repo-two" in names
+    assert "acme/repo-three" in names
+
+    direct = service._inspect_repo_skills(
+        resp.results[-1],
+        query="shader",
+        bypass_cache=True,
+        remaining_budget=0,
+        rate_limited=False,
+    )
+    assert direct == ([], 0, False, 0, False, [])
+    assert len(tree_urls) == 1

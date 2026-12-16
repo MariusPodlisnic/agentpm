@@ -648,6 +648,8 @@ class RegistryService:
         remaining_budget: int,
         rate_limited: bool,
     ) -> tuple[list[RegistryEntry], int, bool, int, bool, list[str]]:
+        if remaining_budget <= 0:
+            return [], 0, False, remaining_budget, rate_limited, []
         warnings: list[str] = []
         try:
             skill_paths = self._fetch_github_tree_skill_paths(
@@ -733,6 +735,8 @@ class RegistryService:
         rate_limited = False
 
         for repo_entry in prioritized_repos:
+            if remaining_skill_budget <= 0:
+                break
             if repo_entry.name in discovered_by_repo:
                 continue
             (
