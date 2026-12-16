@@ -1,5 +1,5 @@
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 import typer
 from rich.console import Console
@@ -11,7 +11,7 @@ from agentpm.adapters import (
     resolve_target_adapters,
     resolve_target_adapters_with_warnings,
 )
-from agentpm.models import BundleManifest, InstallScope, RollbackClientResult
+from agentpm.models import BundleManifest, DoctorReport, InstallScope, RollbackClientResult
 from agentpm.services.bundles import (
     DEFAULT_BUNDLE_FILENAME,
     BundleError,
@@ -21,7 +21,12 @@ from agentpm.services.bundles import (
     list_bundles,
 )
 from agentpm.services.doctor import DEFAULT_HANDSHAKE_TIMEOUT_SECONDS, run_doctor
-from agentpm.services.installer import InstallError, install_plugin, uninstall_plugin
+from agentpm.services.installer import (
+    InstallError,
+    install_plugin,
+    list_installed,
+    uninstall_plugin,
+)
 from agentpm.services.registry import search_registry
 from agentpm.services.validator import validate_plugin
 from agentpm.ui.app import launch_tui
@@ -91,6 +96,36 @@ def _confirm_bundle_install(bundle: BundleManifest) -> bool:
             default=False,
         )
     )
+
+
+def _render_doctor_report(report: DoctorReport) -> None:
+    if not report.checks:
+        console.print("[yellow]No configured MCP servers or installed skills found.[/yellow]")
+        return
+
+    table = Table(title="AgentPM Doctor Diagnostics")
+    table.add_column("Status", no_wrap=True)
+    table.add_column("Category", style="cyan", no_wrap=True)
+    table.add_column("Target", style="magenta")
+    table.add_column("Details")
+
+    for check in report.checks:
+        if check.status == "pass":
+            status_cell = "[green]PASS[/green]"
+        elif check.status == "warn":
+            status_cell = "[yellow]WARN[/yellow]"
+        else:
+            status_cell = "[red]FAIL[/red]"
+        table.add_row(status_cell, check.category, check.target, check.detail)
+
+    console.print(table)
+    console.print(
+        f"Summary: [green]{report.passed_count} passed[/green], "
+        f"[red]{report.failed_count} failed[/red]"
+    )
+
+    if report.has_failures:
+        raise typer.Exit(code=1)
 
 
 @app.callback()
@@ -178,13 +213,36 @@ def install(
             help="Comma-separated target clients (e.g. cursor,claude,antigravity).",
         ),
     ] = None,
+    scope: Annotated[
+        InstallScope,
+        typer.Option("--scope", help="Install scope (global or project)."),
+    ] = "global",
+    write_secrets: Annotated[
+        bool,
+        typer.Option(
+            "--write-secrets",
+            help="Write resolved env secrets directly into client configs.",
+        ),
+    ] = False,
+    verify: Annotated[
+        bool,
+        typer.Option(
+            "--verify",
+            help="Run agentpm doctor verification after install.",
+        ),
+    ] = False,
 ) -> None:
     target_clients = _parse_client_list(to)
+    effective_write_secrets: bool | None = (
+        True if write_secrets else (False if scope == "project" else None)
+    )
     try:
         result = install_plugin(
             name,
             target_clients=target_clients,
             secret_prompt=_prompt_secret_env,
+            scope=scope,
+            write_secrets=effective_write_secrets,
         )
     except (InstallError, ConfigFormatError, ValueError) as exc:
         console.print(f"[red]Install failed: {exc}[/red]")
@@ -193,11 +251,16 @@ def install(
     summary = Table(title=f"Installed Plugin: {result.name}")
     summary.add_column("Field", style="cyan", no_wrap=True)
     summary.add_column("Value", style="green")
+    summary.add_row("Scope", result.scope)
     summary.add_row("Plugin Root", str(result.install_path))
     summary.add_row("Plugin Data", str(result.data_path))
     summary.add_row(
         "MCP Servers",
         ", ".join(result.synced_servers) if result.synced_servers else "none",
+    )
+    summary.add_row(
+        "Skills",
+        ", ".join(result.synced_skills) if result.synced_skills else "none",
     )
     summary.add_row(
         "Synced Clients",
@@ -209,6 +272,17 @@ def install(
             ", ".join(str(path) for path in result.backups.values()),
         )
     console.print(summary)
+
+    for warning in result.warnings:
+        console.print(f"[yellow]Warning: {warning}[/yellow]")
+
+    if verify:
+        try:
+            report = run_doctor(target_clients=result.synced_clients or target_clients)
+        except ValueError as exc:
+            console.print(f"[red]Doctor verification failed: {exc}[/red]")
+            raise typer.Exit(code=1) from exc
+        _render_doctor_report(report)
 
 
 @app.command()
@@ -224,10 +298,14 @@ def uninstall(
             help="Comma-separated target clients to remove MCP servers from.",
         ),
     ] = None,
+    scope: Annotated[
+        InstallScope,
+        typer.Option("--scope", help="Install scope (global or project)."),
+    ] = "global",
 ) -> None:
     target_clients = _parse_client_list(from_clients)
     try:
-        result = uninstall_plugin(name, target_clients=target_clients)
+        result = uninstall_plugin(name, target_clients=target_clients, scope=scope)
     except (InstallError, ConfigFormatError, ValueError) as exc:
         console.print(f"[red]Uninstall failed: {exc}[/red]")
         raise typer.Exit(code=1) from exc
@@ -244,12 +322,54 @@ def uninstall(
         summary.add_row("Removed Servers", removed_desc)
     else:
         summary.add_row("Removed Servers", "none")
+    if result.removed_skills:
+        skills_desc = ", ".join(
+            f"{client}: {', '.join(skills)}"
+            for client, skills in result.removed_skills.items()
+        )
+        summary.add_row("Removed Skills", skills_desc)
+    else:
+        summary.add_row("Removed Skills", "none")
     if result.backups:
         summary.add_row(
             "Backups",
             ", ".join(str(path) for path in result.backups.values()),
         )
     console.print(summary)
+
+
+@app.command("list")
+def list_installed_cmd(
+    scope: Annotated[
+        Literal["global", "project", "all"],
+        typer.Option(
+            "--scope",
+            help="Filter installed plugins by scope (global, project, or all).",
+        ),
+    ] = "all",
+) -> None:
+    try:
+        records = list_installed(scope=scope)
+    except ValueError as exc:
+        console.print(f"[red]List failed: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    if not records:
+        console.print("[yellow]No plugins installed.[/yellow]")
+        return
+
+    table = Table(title="Installed Plugins")
+    table.add_column("Name", style="cyan")
+    table.add_column("Scope", style="magenta", no_wrap=True)
+    table.add_column("Servers", style="green")
+    table.add_column("Skills", style="blue")
+    table.add_column("Clients", style="yellow")
+    for record in records:
+        servers = ", ".join(record.server_names) if record.server_names else "none"
+        skills = ", ".join(record.skill_names) if record.skill_names else "none"
+        clients = ", ".join(record.clients) if record.clients else "none"
+        table.add_row(record.name, record.scope, servers, skills, clients)
+    console.print(table)
 
 
 @bundle_app.command("export")
@@ -409,33 +529,7 @@ def doctor(
         console.print(f"[red]Doctor failed: {exc}[/red]")
         raise typer.Exit(code=1) from exc
 
-    if not report.checks:
-        console.print("[yellow]No configured MCP servers or installed skills found.[/yellow]")
-        return
-
-    table = Table(title="AgentPM Doctor Diagnostics")
-    table.add_column("Status", no_wrap=True)
-    table.add_column("Category", style="cyan", no_wrap=True)
-    table.add_column("Target", style="magenta")
-    table.add_column("Details")
-
-    for check in report.checks:
-        if check.status == "pass":
-            status_cell = "[green]PASS[/green]"
-        elif check.status == "warn":
-            status_cell = "[yellow]WARN[/yellow]"
-        else:
-            status_cell = "[red]FAIL[/red]"
-        table.add_row(status_cell, check.category, check.target, check.detail)
-
-    console.print(table)
-    console.print(
-        f"Summary: [green]{report.passed_count} passed[/green], "
-        f"[red]{report.failed_count} failed[/red]"
-    )
-
-    if report.has_failures:
-        raise typer.Exit(code=1)
+    _render_doctor_report(report)
 
 
 @app.command()
@@ -521,6 +615,7 @@ __all__: list[str] = [
     "bundle_use",
     "doctor",
     "install",
+    "list_installed_cmd",
     "main",
     "rollback",
     "search",

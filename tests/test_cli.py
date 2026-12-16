@@ -15,6 +15,7 @@ from agentpm.models import (
     BundleSwitchResult,
     DiagnosticCheck,
     DoctorReport,
+    InstalledPluginRecord,
     InstallResult,
     RegistryEntry,
     SearchResponse,
@@ -32,6 +33,7 @@ def test_cli_help_lists_core_commands() -> None:
     assert "search" in result.output
     assert "install" in result.output
     assert "uninstall" in result.output
+    assert "list" in result.output
     assert "bundle" in result.output
     assert "doctor" in result.output
     assert "rollback" in result.output
@@ -132,9 +134,13 @@ def test_cli_install_parses_to_clients_and_renders_summary(
         source: str,
         target_clients: list[str] | None = None,
         secret_prompt: object = None,
+        scope: str = "global",
+        write_secrets: bool | None = None,
     ) -> InstallResult:
         assert source == "/tmp/my-plugin"
         assert target_clients is not None
+        assert scope == "global"
+        assert write_secrets is None
         captured_targets.extend(target_clients)
         assert callable(secret_prompt)
         return InstallResult(
@@ -165,9 +171,11 @@ def test_cli_uninstall_renders_summary(
     def fake_uninstall(
         name: str,
         target_clients: list[str] | None = None,
+        scope: str = "global",
     ) -> UninstallResult:
         assert name == "my-plugin"
         assert target_clients is None
+        assert scope == "global"
         return UninstallResult(
             name="my-plugin",
             removed_files=True,
@@ -492,3 +500,166 @@ def test_cli_rollback_exits_nonzero_on_invalid_client_or_scope(
     res = runner.invoke(app, ["rollback", "--clients", "claude", "--scope", "project", "--yes"])
     assert res.exit_code == 1
     assert "Rollback failed" in res.output
+
+
+def test_cli_list_shows_installed_plugins_and_bundles(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        cli,
+        "list_installed",
+        lambda scope="all": [
+            InstalledPluginRecord(
+                name="demo-plugin",
+                source="local",
+                install_path=tmp_path / "demo",
+                data_path=tmp_path / "data",
+                server_names=["demo-srv"],
+                skill_names=["demo-skill"],
+                clients=["cursor"],
+                scope="project",
+            )
+        ],
+    )
+    res = runner.invoke(app, ["list", "--scope", "project"])
+    assert res.exit_code == 0
+    assert "demo-plugin" in res.output
+    assert "demo-srv" in res.output
+    assert "demo-skill" in res.output
+    assert "project" in res.output
+    assert "cursor" in res.output
+
+
+def test_cli_list_handles_empty_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cli, "list_installed", lambda scope="all": [])
+
+    res = runner.invoke(app, ["list"])
+    assert res.exit_code == 0
+    assert "No plugins installed" in res.output
+
+
+def test_cli_install_scope_project_write_secrets_and_verify(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: list[dict[str, object]] = []
+
+    def fake_install(
+        source: str,
+        target_clients: list[str] | None = None,
+        secret_prompt: object = None,
+        scope: str = "global",
+        write_secrets: bool | None = None,
+    ) -> InstallResult:
+        captured.append(
+            {
+                "source": source,
+                "target_clients": target_clients,
+                "scope": scope,
+                "write_secrets": write_secrets,
+            }
+        )
+        return InstallResult(
+            name="demo-plugin",
+            install_path=tmp_path / ".agentpm" / "plugins" / "demo-plugin",
+            data_path=tmp_path / ".agentpm" / "data" / "demo-plugin",
+            scope="project",
+            synced_servers=["demo-srv"],
+            synced_skills=["demo-skill"],
+            synced_clients=["cursor"],
+            warnings=["Add '.agentpm/' to .gitignore"],
+        )
+
+    monkeypatch.setattr(cli, "install_plugin", fake_install)
+
+    res_default_project = runner.invoke(
+        app,
+        ["install", "/tmp/demo-plugin", "--scope", "project"],
+    )
+    assert res_default_project.exit_code == 0
+    assert captured[-1]["scope"] == "project"
+    assert captured[-1]["write_secrets"] is False
+    assert "demo-skill" in res_default_project.output
+    assert "Add '.agentpm/' to .gitignore" in res_default_project.output
+
+    doctor_calls: list[list[str] | None] = []
+
+    def fake_doctor_ok(target_clients: list[str] | None = None) -> DoctorReport:
+        doctor_calls.append(target_clients)
+        return DoctorReport(
+            checks=[
+                DiagnosticCheck(
+                    category="MCP Server",
+                    target="cursor / demo-srv",
+                    status="pass",
+                    detail="stdio initialize handshake succeeded",
+                )
+            ]
+        )
+
+    monkeypatch.setattr(cli, "run_doctor", fake_doctor_ok)
+
+    res_verify_ok = runner.invoke(
+        app,
+        ["install", "/tmp/demo-plugin", "--scope", "project", "--write-secrets", "--verify"],
+    )
+    assert res_verify_ok.exit_code == 0
+    assert captured[-1]["write_secrets"] is True
+    assert doctor_calls == [["cursor"]]
+    assert "PASS" in res_verify_ok.output
+
+    monkeypatch.setattr(
+        cli,
+        "run_doctor",
+        lambda target_clients=None: DoctorReport(
+            checks=[
+                DiagnosticCheck(
+                    category="MCP Server",
+                    target="cursor / demo-srv",
+                    status="fail",
+                    detail="Executable not found",
+                )
+            ]
+        ),
+    )
+
+    res_verify_fail = runner.invoke(
+        app,
+        ["install", "/tmp/demo-plugin", "--scope", "project", "--verify"],
+    )
+    assert res_verify_fail.exit_code == 1
+    assert "FAIL" in res_verify_fail.output
+
+
+def test_cli_uninstall_passes_scope_project(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, object] = {}
+
+    def fake_uninstall(
+        name: str,
+        target_clients: list[str] | None = None,
+        scope: str = "global",
+    ) -> UninstallResult:
+        captured["name"] = name
+        captured["target_clients"] = target_clients
+        captured["scope"] = scope
+        return UninstallResult(
+            name=name,
+            removed_files=True,
+            removed_servers={"cursor": ["demo-srv"]},
+            removed_skills={"cursor": ["demo-skill"]},
+        )
+
+    monkeypatch.setattr(cli, "uninstall_plugin", fake_uninstall)
+
+    res = runner.invoke(
+        app,
+        ["uninstall", "demo-plugin", "--from", "cursor", "--scope", "project"],
+    )
+    assert res.exit_code == 0
+    assert captured == {
+        "name": "demo-plugin",
+        "target_clients": ["cursor"],
+        "scope": "project",
+    }
+    assert "demo-skill" in res.output
