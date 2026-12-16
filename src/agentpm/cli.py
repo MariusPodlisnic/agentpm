@@ -15,6 +15,7 @@ from agentpm.services.bundles import (
     install_bundle,
     list_bundles,
 )
+from agentpm.services.doctor import DEFAULT_HANDSHAKE_TIMEOUT_SECONDS, run_doctor
 from agentpm.services.installer import InstallError, install_plugin, uninstall_plugin
 from agentpm.services.registry import search_registry
 from agentpm.services.validator import validate_plugin
@@ -376,6 +377,60 @@ def bundle_list() -> None:
     console.print(table)
 
 
+@app.command()
+def doctor(
+    clients: Annotated[
+        str | None,
+        typer.Option("--clients", help="Comma-separated clients to diagnose."),
+    ] = None,
+    timeout: Annotated[
+        float,
+        typer.Option(
+            "--timeout",
+            min=0.5,
+            max=30.0,
+            help="Timeout in seconds for stdio JSON-RPC initialize handshakes.",
+        ),
+    ] = DEFAULT_HANDSHAKE_TIMEOUT_SECONDS,
+) -> None:
+    try:
+        report = run_doctor(
+            target_clients=_parse_client_list(clients),
+            handshake_timeout=timeout,
+        )
+    except ValueError as exc:
+        console.print(f"[red]Doctor failed: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    if not report.checks:
+        console.print("[yellow]No configured MCP servers or installed skills found.[/yellow]")
+        return
+
+    table = Table(title="AgentPM Doctor Diagnostics")
+    table.add_column("Status", no_wrap=True)
+    table.add_column("Category", style="cyan", no_wrap=True)
+    table.add_column("Target", style="magenta")
+    table.add_column("Details")
+
+    for check in report.checks:
+        if check.status == "pass":
+            status_cell = "[green]PASS[/green]"
+        elif check.status == "warn":
+            status_cell = "[yellow]WARN[/yellow]"
+        else:
+            status_cell = "[red]FAIL[/red]"
+        table.add_row(status_cell, check.category, check.target, check.detail)
+
+    console.print(table)
+    console.print(
+        f"Summary: [green]{report.passed_count} passed[/green], "
+        f"[red]{report.failed_count} failed[/red]"
+    )
+
+    if report.has_failures:
+        raise typer.Exit(code=1)
+
+
 __all__: list[str] = [
     "app",
     "bundle_app",
@@ -383,6 +438,7 @@ __all__: list[str] = [
     "bundle_install",
     "bundle_list",
     "bundle_use",
+    "doctor",
     "install",
     "main",
     "search",

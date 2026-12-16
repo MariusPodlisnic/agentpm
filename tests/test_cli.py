@@ -12,6 +12,8 @@ from agentpm.models import (
     BundleLockEntry,
     BundleManifest,
     BundleSwitchResult,
+    DiagnosticCheck,
+    DoctorReport,
     InstallResult,
     RegistryEntry,
     SearchResponse,
@@ -30,6 +32,7 @@ def test_cli_help_lists_core_commands() -> None:
     assert "install" in result.output
     assert "uninstall" in result.output
     assert "bundle" in result.output
+    assert "doctor" in result.output
 
 
 def test_cli_validate_valid_plugin_exits_zero(tmp_path: Path) -> None:
@@ -274,3 +277,47 @@ def test_cli_bundle_subcommands(
     assert list_res.exit_code == 0
     assert "team-pack" in list_res.output
     assert "active" in list_res.output
+
+
+def test_cli_doctor_exits_zero_when_healthy_and_nonzero_on_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        cli,
+        "run_doctor",
+        lambda target_clients=None, handshake_timeout=5.0: DoctorReport(
+            checks=[
+                DiagnosticCheck(
+                    category="MCP Server",
+                    target="cursor / fs",
+                    status="pass",
+                    detail="stdio initialize handshake succeeded",
+                )
+            ]
+        ),
+    )
+
+    ok_res = runner.invoke(app, ["doctor"])
+    assert ok_res.exit_code == 0
+    assert "PASS" in ok_res.output
+    assert "cursor / fs" in ok_res.output
+
+    monkeypatch.setattr(
+        cli,
+        "run_doctor",
+        lambda target_clients=None, handshake_timeout=5.0: DoctorReport(
+            checks=[
+                DiagnosticCheck(
+                    category="MCP Server",
+                    target="cursor / broken-srv",
+                    status="fail",
+                    detail="Executable 'bad-bin' not found on PATH",
+                )
+            ]
+        ),
+    )
+
+    fail_res = runner.invoke(app, ["doctor"])
+    assert fail_res.exit_code == 1
+    assert "FAIL" in fail_res.output
+    assert "broken-srv" in fail_res.output
