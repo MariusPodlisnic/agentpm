@@ -321,3 +321,18 @@ def test_cli_doctor_exits_zero_when_healthy_and_nonzero_on_failure(
     assert fail_res.exit_code == 1
     assert "FAIL" in fail_res.output
     assert "broken-srv" in fail_res.output
+
+
+def test_cli_bare_invocation_launches_tui(monkeypatch: pytest.MonkeyPatch) -> None:
+    launched = False
+
+    def fake_launch() -> None:
+        nonlocal launched
+        launched = True
+
+    monkeypatch.setattr(cli, "launch_tui", fake_launch)
+
+    result = runner.invoke(app, [])
+
+    assert result.exit_code == 0
+    assert launched is True

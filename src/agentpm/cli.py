@@ -19,11 +19,12 @@ from agentpm.services.doctor import DEFAULT_HANDSHAKE_TIMEOUT_SECONDS, run_docto
 from agentpm.services.installer import InstallError, install_plugin, uninstall_plugin
 from agentpm.services.registry import search_registry
 from agentpm.services.validator import validate_plugin
+from agentpm.ui.app import launch_tui
 
 app = typer.Typer(
     name="agentpm",
     help="Package manager and validator for Agent Plugins and MCP servers.",
-    no_args_is_help=True,
+    invoke_without_command=True,
 )
 bundle_app = typer.Typer(
     name="bundle",
@@ -88,8 +89,9 @@ def _confirm_bundle_install(bundle: BundleManifest) -> bool:
 
 
 @app.callback()
-def main() -> None:
-    pass
+def main(ctx: typer.Context) -> None:
+    if ctx.invoked_subcommand is None:
+        launch_tui()
 
 
 @app.command()
