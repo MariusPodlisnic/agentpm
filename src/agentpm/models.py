@@ -1,0 +1,120 @@
+from pathlib import Path
+from typing import Literal, Self
+
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
+
+TransportType = Literal["stdio", "streamable-http", "sse"]
+
+
+def _validate_non_blank(value: str, field_name: str) -> str:
+    stripped = value.strip()
+    if not stripped:
+        raise ValueError(f"{field_name} must not be empty or whitespace")
+    return stripped
+
+
+class PluginManifest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="allow")
+
+    schema_url: str = Field(alias="$schema", min_length=1)
+    name: str = Field(min_length=1)
+    version: str | None = None
+    description: str | None = None
+    skills: str | list[str] | None = None
+    mcp: str | None = None
+
+    @field_validator("schema_url")
+    @classmethod
+    def validate_schema_url(cls, value: str) -> str:
+        return _validate_non_blank(value, "$schema")
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        return _validate_non_blank(value, "name")
+
+
+class SkillFrontmatter(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    name: str = Field(min_length=1)
+    description: str = Field(min_length=1)
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        return _validate_non_blank(value, "name")
+
+    @field_validator("description")
+    @classmethod
+    def validate_description(cls, value: str) -> str:
+        return _validate_non_blank(value, "description")
+
+
+class McpServerConfig(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="allow")
+
+    transport: TransportType = Field(
+        default="stdio",
+        validation_alias=AliasChoices("transport", "type"),
+    )
+    command: str | None = None
+    args: list[str] = Field(default_factory=list)
+    env: dict[str, str] = Field(default_factory=dict)
+    cwd: str | None = None
+    url: str | None = None
+    headers: dict[str, str] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def validate_transport_fields(self) -> Self:
+        if self.transport == "stdio":
+            if self.command is None or not self.command.strip():
+                raise ValueError("stdio transport requires a non-empty command")
+        elif (
+            self.url is None
+            or not self.url.strip()
+            or not self.url.startswith(("http://", "https://"))
+        ):
+            raise ValueError(f"{self.transport} transport requires an http:// or https:// url")
+        return self
+
+
+class McpConfig(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="allow")
+
+    schema_url: str | None = Field(default=None, alias="$schema")
+    mcp_servers: dict[str, McpServerConfig] = Field(alias="mcpServers")
+
+
+class ValidationIssue(BaseModel):
+    path: str
+    message: str
+
+
+class ValidatedSkill(BaseModel):
+    directory: str
+    frontmatter: SkillFrontmatter
+
+
+class ValidationResult(BaseModel):
+    plugin_root: Path
+    manifest: PluginManifest | None = None
+    skills: list[ValidatedSkill] = Field(default_factory=list)
+    mcp_config: McpConfig | None = None
+    errors: list[ValidationIssue] = Field(default_factory=list)
+
+    @property
+    def is_valid(self) -> bool:
+        return len(self.errors) == 0
+
+
+__all__: list[str] = [
+    "McpConfig",
+    "McpServerConfig",
+    "PluginManifest",
+    "SkillFrontmatter",
+    "TransportType",
+    "ValidatedSkill",
+    "ValidationIssue",
+    "ValidationResult",
+]
