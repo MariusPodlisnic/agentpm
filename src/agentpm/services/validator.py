@@ -1,4 +1,6 @@
+import errno
 import json
+import os
 from pathlib import Path
 
 import yaml
@@ -22,6 +24,13 @@ def ensure_within_root(plugin_root: Path, target: Path) -> Path:
     root_resolved = plugin_root.resolve()
     if ".." in target.parts:
         raise PathContainmentError(f"Path traversal '..' is not allowed: {target}")
+    try:
+        os.stat(target)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise PathContainmentError(
+                f"Failed to resolve symlink loop for {target}: {exc}"
+            ) from exc
     try:
         target_resolved = target.resolve(strict=False)
     except (OSError, RuntimeError) as exc:
