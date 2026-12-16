@@ -130,7 +130,39 @@ class SearchResponse(BaseModel):
     warnings: list[str] = Field(default_factory=list)
 
 
+class InstalledPluginRecord(BaseModel):
+    name: str
+    source: str
+    install_path: Path
+    data_path: Path
+    server_names: list[str] = Field(default_factory=list)
+    clients: list[str] = Field(default_factory=list)
+
+
+class InstallState(BaseModel):
+    plugins: dict[str, InstalledPluginRecord] = Field(default_factory=dict)
+
+
+class InstallResult(BaseModel):
+    name: str
+    install_path: Path
+    data_path: Path
+    synced_servers: list[str] = Field(default_factory=list)
+    synced_clients: list[str] = Field(default_factory=list)
+    backups: dict[str, Path] = Field(default_factory=dict)
+
+
+class UninstallResult(BaseModel):
+    name: str
+    removed_files: bool
+    removed_servers: dict[str, list[str]] = Field(default_factory=dict)
+    backups: dict[str, Path] = Field(default_factory=dict)
+
+
 __all__: list[str] = [
+    "InstallResult",
+    "InstallState",
+    "InstalledPluginRecord",
     "McpConfig",
     "McpServerConfig",
     "PluginManifest",
@@ -140,6 +172,7 @@ __all__: list[str] = [
     "SearchResponse",
     "SkillFrontmatter",
     "TransportType",
+    "UninstallResult",
     "ValidatedSkill",
     "ValidationIssue",
     "ValidationResult",
