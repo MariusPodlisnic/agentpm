@@ -15,7 +15,11 @@ from agentpm.models import (
     InstallResult,
     InstallState,
     McpConfig,
+    McpRegistryPackage,
+    McpRegistryRemote,
+    McpRegistryServerDetail,
     McpServerConfig,
+    TransportType,
     UninstallResult,
 )
 from agentpm.services.registry import RegistryService
@@ -158,6 +162,90 @@ def serialize_mcp_server(server: McpServerConfig) -> dict[str, Any]:
     if server.headers:
         remote_entry["headers"] = dict(server.headers)
     return remote_entry
+
+
+def _derive_server_key(name: str) -> str:
+    candidate = name.strip().strip("/").rsplit("/", 1)[-1].strip()
+    if not candidate:
+        raise InstallError(f"Cannot derive server key from MCP server name: '{name}'")
+    return candidate
+
+
+def _synthesize_package_server(package: McpRegistryPackage) -> McpServerConfig | None:
+    registry_type = package.registry_type.strip().lower()
+    if registry_type not in ("npm", "pypi", "oci"):
+        return None
+    identifier = package.identifier.strip()
+    if not identifier:
+        raise InstallError(f"Package '{package.registry_type}' is missing a valid identifier")
+
+    hint = (
+        package.runtime_hint.strip()
+        if package.runtime_hint is not None and package.runtime_hint.strip()
+        else None
+    )
+    runtime_args = list(package.runtime_arguments)
+    package_args = list(package.package_arguments)
+
+    if registry_type == "npm":
+        command = hint or "npx"
+        if command == "npx" and "-y" not in runtime_args and "--yes" not in runtime_args:
+            runtime_args = ["-y", *runtime_args]
+        args = [*runtime_args, identifier, *package_args]
+    elif registry_type == "pypi":
+        command = hint or "uvx"
+        args = [*runtime_args, identifier, *package_args]
+    else:
+        command = hint or "docker"
+        args = ["run", "-i", "--rm", *runtime_args, identifier, *package_args]
+
+    env = {
+        env_var.name.strip(): f"${{{env_var.name.strip()}}}"
+        for env_var in package.environment_variables
+        if env_var.name.strip() and (env_var.is_required or env_var.is_secret)
+    }
+
+    return McpServerConfig(
+        transport="stdio",
+        command=command,
+        args=args,
+        env=env,
+    )
+
+
+def _synthesize_remote_server(remote: McpRegistryRemote) -> McpServerConfig | None:
+    transport = remote.transport.strip().lower()
+    if transport not in ("streamable-http", "sse"):
+        return None
+    remote_transport: TransportType = (
+        "streamable-http" if transport == "streamable-http" else "sse"
+    )
+    try:
+        return McpServerConfig(
+            transport=remote_transport,
+            url=remote.url.strip(),
+            headers=dict(remote.headers),
+        )
+    except ValidationError as exc:
+        raise InstallError(f"Invalid remote MCP server configuration: {exc}") from exc
+
+
+def synthesize_mcp_config(detail: McpRegistryServerDetail) -> McpConfig:
+    server_key = _derive_server_key(detail.name)
+
+    for package in detail.packages:
+        server = _synthesize_package_server(package)
+        if server is not None:
+            return McpConfig(mcpServers={server_key: server})
+
+    for remote in detail.remotes:
+        server = _synthesize_remote_server(remote)
+        if server is not None:
+            return McpConfig(mcpServers={server_key: server})
+
+    raise InstallError(
+        f"No supported package or remote transport found for MCP server '{detail.name}'"
+    )
 
 
 def _resolve_git_clone_url(source: str, registry_service: RegistryService | None) -> str:
@@ -402,5 +490,6 @@ __all__: list[str] = [
     "install_plugin",
     "resolve_mcp_env_secrets",
     "serialize_mcp_server",
+    "synthesize_mcp_config",
     "uninstall_plugin",
 ]

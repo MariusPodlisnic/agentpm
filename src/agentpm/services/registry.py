@@ -9,7 +9,16 @@ from urllib.parse import urlparse
 import httpx
 from pydantic import ValidationError
 
-from agentpm.models import RegistryEntry, RegistryItemType, SearchCacheEntry, SearchResponse
+from agentpm.models import (
+    McpRegistryEnvVar,
+    McpRegistryPackage,
+    McpRegistryRemote,
+    McpRegistryServerDetail,
+    RegistryEntry,
+    RegistryItemType,
+    SearchCacheEntry,
+    SearchResponse,
+)
 
 MCP_REGISTRY_URL: str = "https://registry.modelcontextprotocol.io/v0/servers"
 GITHUB_REPO_SEARCH_URL: str = "https://api.github.com/search/repositories"
@@ -109,6 +118,92 @@ def _extract_tools(server_data: dict[str, Any]) -> list[str]:
     return tools
 
 
+def _iter_active_mcp_servers(
+    raw_servers: list[dict[str, Any]],
+) -> list[tuple[str, bool, dict[str, Any]]]:
+    active: list[tuple[str, bool, dict[str, Any]]] = []
+    for item in raw_servers:
+        server_data = item.get("server")
+        if not isinstance(server_data, dict):
+            server_data = item
+
+        official_meta = _extract_official_meta(item, server_data)
+        if official_meta.get("status") != "active":
+            continue
+
+        name = server_data.get("name")
+        if not isinstance(name, str) or not name.strip():
+            continue
+
+        is_latest = bool(official_meta.get("isLatest", False))
+        active.append((name, is_latest, server_data))
+    return active
+
+
+def _parse_registry_packages(raw_packages: object) -> list[McpRegistryPackage]:
+    if not isinstance(raw_packages, list):
+        return []
+    packages: list[McpRegistryPackage] = []
+    for item in raw_packages:
+        if not isinstance(item, dict):
+            continue
+        registry_type = item.get("registryType")
+        identifier = item.get("identifier")
+        if (
+            not isinstance(registry_type, str)
+            or not registry_type.strip()
+            or not isinstance(identifier, str)
+            or not identifier.strip()
+        ):
+            continue
+
+        raw_env_vars = item.get("environmentVariables")
+        env_vars: list[McpRegistryEnvVar] = []
+        if isinstance(raw_env_vars, list):
+            for env_item in raw_env_vars:
+                if not isinstance(env_item, dict):
+                    continue
+                env_name = env_item.get("name")
+                if not isinstance(env_name, str) or not env_name.strip():
+                    continue
+                try:
+                    env_vars.append(McpRegistryEnvVar.model_validate(env_item))
+                except ValidationError:
+                    continue
+
+        package_payload = dict(item)
+        package_payload["environmentVariables"] = env_vars
+        try:
+            packages.append(McpRegistryPackage.model_validate(package_payload))
+        except ValidationError:
+            continue
+    return packages
+
+
+def _parse_registry_remotes(raw_remotes: object) -> list[McpRegistryRemote]:
+    if not isinstance(raw_remotes, list):
+        return []
+    remotes: list[McpRegistryRemote] = []
+    for item in raw_remotes:
+        if not isinstance(item, dict):
+            continue
+        url = item.get("url")
+        if not isinstance(url, str) or not url.strip():
+            continue
+        transport_value = item.get("type")
+        if not (isinstance(transport_value, str) and transport_value.strip()):
+            transport_value = item.get("transport")
+        if isinstance(transport_value, dict):
+            transport_value = transport_value.get("type")
+        if not isinstance(transport_value, str) or not transport_value.strip():
+            continue
+        try:
+            remotes.append(McpRegistryRemote.model_validate(item))
+        except ValidationError:
+            continue
+    return remotes
+
+
 def _classify_github_repo(topics: list[str]) -> RegistryItemType:
     normalized = {topic.lower() for topic in topics}
     if "agent-skills" in normalized and "agent-plugin" not in normalized:
@@ -177,7 +272,7 @@ class RegistryService:
         except OSError:
             return
 
-    def search_mcp_registry(self, query: str, limit: int = 20) -> list[RegistryEntry]:
+    def _fetch_mcp_registry_servers(self, query: str, limit: int) -> list[dict[str, Any]]:
         response = self._client.get(
             MCP_REGISTRY_URL,
             params={"search": query, "limit": limit},
@@ -191,24 +286,12 @@ class RegistryService:
         raw_servers = payload.get("servers")
         if not isinstance(raw_servers, list):
             return []
+        return [item for item in raw_servers if isinstance(item, dict)]
 
+    def search_mcp_registry(self, query: str, limit: int = 20) -> list[RegistryEntry]:
+        raw_servers = self._fetch_mcp_registry_servers(query, limit=limit)
         deduped: dict[str, tuple[bool, RegistryEntry]] = {}
-        for item in raw_servers:
-            if not isinstance(item, dict):
-                continue
-            server_data = item.get("server")
-            if not isinstance(server_data, dict):
-                server_data = item
-
-            official_meta = _extract_official_meta(item, server_data)
-            if official_meta.get("status") != "active":
-                continue
-
-            name = server_data.get("name")
-            if not isinstance(name, str) or not name.strip():
-                continue
-
-            is_latest = bool(official_meta.get("isLatest", False))
+        for name, is_latest, server_data in _iter_active_mcp_servers(raw_servers):
             description = server_data.get("description")
             version = server_data.get("version")
 
@@ -229,6 +312,34 @@ class RegistryService:
                 deduped[name] = (is_latest, entry)
 
         return [entry for _, entry in deduped.values()]
+
+    def get_mcp_server_detail(self, name: str) -> McpRegistryServerDetail | None:
+        target_name = name.strip()
+        if not target_name:
+            return None
+
+        raw_servers = self._fetch_mcp_registry_servers(target_name, limit=20)
+        selected: tuple[bool, dict[str, Any]] | None = None
+        for server_name, is_latest, server_data in _iter_active_mcp_servers(raw_servers):
+            if server_name != target_name:
+                continue
+            if selected is None or (is_latest and not selected[0]):
+                selected = (is_latest, server_data)
+
+        if selected is None:
+            return None
+
+        server_data = selected[1]
+        description = server_data.get("description")
+        version = server_data.get("version")
+        return McpRegistryServerDetail(
+            name=target_name,
+            description=description if isinstance(description, str) else "",
+            version=version if isinstance(version, str) else None,
+            repository_url=_extract_repository_url(server_data),
+            packages=_parse_registry_packages(server_data.get("packages")),
+            remotes=_parse_registry_remotes(server_data.get("remotes")),
+        )
 
     def search_github(
         self,

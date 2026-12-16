@@ -4,13 +4,20 @@ from pathlib import Path
 import pytest
 
 from agentpm.adapters import AntigravityAdapter, ClaudeAdapter, CursorAdapter
-from agentpm.models import McpConfig
+from agentpm.models import (
+    McpConfig,
+    McpRegistryEnvVar,
+    McpRegistryPackage,
+    McpRegistryRemote,
+    McpRegistryServerDetail,
+)
 from agentpm.services.installer import (
     InstallError,
     MissingEnvSecretError,
     PluginInstaller,
     PluginNotInstalledError,
     expand_mcp_variables,
+    synthesize_mcp_config,
 )
 
 
@@ -217,3 +224,173 @@ def test_uninstall_missing_plugin_raises(tmp_path: Path) -> None:
 
     with pytest.raises(PluginNotInstalledError):
         installer.uninstall("not-installed", adapters=[])
+
+
+def test_synthesize_mcp_config_handles_npm_pypi_oci_and_remote() -> None:
+    npm_cfg = synthesize_mcp_config(
+        McpRegistryServerDetail(
+            name="com.example/npm-srv",
+            packages=[
+                McpRegistryPackage(
+                    registry_type="npm",
+                    identifier="@example/srv",
+                    environment_variables=[McpRegistryEnvVar(name="API_KEY", is_required=True)],
+                )
+            ],
+        )
+    )
+    assert npm_cfg.mcp_servers["npm-srv"].command == "npx"
+    assert npm_cfg.mcp_servers["npm-srv"].args == ["-y", "@example/srv"]
+    assert npm_cfg.mcp_servers["npm-srv"].env == {"API_KEY": "${API_KEY}"}
+
+    pypi_cfg = synthesize_mcp_config(
+        McpRegistryServerDetail(
+            name="com.example/py-srv",
+            packages=[McpRegistryPackage(registry_type="pypi", identifier="blender-mcp")],
+        )
+    )
+    assert pypi_cfg.mcp_servers["py-srv"].command == "uvx"
+    assert pypi_cfg.mcp_servers["py-srv"].args == ["blender-mcp"]
+
+    oci_cfg = synthesize_mcp_config(
+        McpRegistryServerDetail(
+            name="com.example/docker-srv",
+            packages=[McpRegistryPackage(registry_type="oci", identifier="ghcr.io/acme/mcp:1")],
+        )
+    )
+    assert oci_cfg.mcp_servers["docker-srv"].command == "docker"
+    assert oci_cfg.mcp_servers["docker-srv"].args == ["run", "-i", "--rm", "ghcr.io/acme/mcp:1"]
+
+    remote_cfg = synthesize_mcp_config(
+        McpRegistryServerDetail(
+            name="com.example/http-srv",
+            remotes=[McpRegistryRemote(transport="streamable-http", url="https://api.example.com/mcp")],
+        )
+    )
+    assert remote_cfg.mcp_servers["http-srv"].transport == "streamable-http"
+    assert remote_cfg.mcp_servers["http-srv"].url == "https://api.example.com/mcp"
+
+
+def test_synthesize_mcp_config_respects_hints_args_and_env_filtering() -> None:
+    npm_with_y = synthesize_mcp_config(
+        McpRegistryServerDetail(
+            name="com.example/already-y",
+            packages=[
+                McpRegistryPackage(
+                    registry_type="npm",
+                    identifier="@example/srv",
+                    runtime_hint="npx",
+                    runtime_arguments=["-y", "--quiet"],
+                    package_arguments=["--port", "3000"],
+                    environment_variables=[
+                        McpRegistryEnvVar(name="REQ_KEY", is_required=True),
+                        McpRegistryEnvVar(name="SECRET_KEY", is_secret=True),
+                        McpRegistryEnvVar(name="OPT_KEY", is_required=False, is_secret=False),
+                    ],
+                )
+            ],
+        )
+    )
+    srv = npm_with_y.mcp_servers["already-y"]
+    assert srv.command == "npx"
+    assert srv.args == ["-y", "--quiet", "@example/srv", "--port", "3000"]
+    assert srv.env == {"REQ_KEY": "${REQ_KEY}", "SECRET_KEY": "${SECRET_KEY}"}
+
+    bunx_cfg = synthesize_mcp_config(
+        McpRegistryServerDetail(
+            name="com.example/bunx-srv",
+            packages=[
+                McpRegistryPackage(
+                    registry_type="npm",
+                    identifier="@example/bun",
+                    runtime_hint="bunx",
+                    runtime_arguments=["--bun"],
+                    package_arguments=["serve"],
+                )
+            ],
+        )
+    )
+    assert bunx_cfg.mcp_servers["bunx-srv"].command == "bunx"
+    assert bunx_cfg.mcp_servers["bunx-srv"].args == ["--bun", "@example/bun", "serve"]
+
+    pypi_cfg = synthesize_mcp_config(
+        McpRegistryServerDetail(
+            name="com.example/custom-py",
+            packages=[
+                McpRegistryPackage(
+                    registry_type="pypi",
+                    identifier="my-mcp",
+                    runtime_hint="pipx",
+                    runtime_arguments=["run"],
+                    package_arguments=["--stdio"],
+                )
+            ],
+        )
+    )
+    assert pypi_cfg.mcp_servers["custom-py"].command == "pipx"
+    assert pypi_cfg.mcp_servers["custom-py"].args == ["run", "my-mcp", "--stdio"]
+
+    oci_cfg = synthesize_mcp_config(
+        McpRegistryServerDetail(
+            name="com.example/custom-oci",
+            packages=[
+                McpRegistryPackage(
+                    registry_type="oci",
+                    identifier="ghcr.io/acme/mcp:2",
+                    runtime_arguments=["-e", "FOO=bar"],
+                    package_arguments=["--readonly"],
+                )
+            ],
+        )
+    )
+    assert oci_cfg.mcp_servers["custom-oci"].command == "docker"
+    assert oci_cfg.mcp_servers["custom-oci"].args == [
+        "run",
+        "-i",
+        "--rm",
+        "-e",
+        "FOO=bar",
+        "ghcr.io/acme/mcp:2",
+        "--readonly",
+    ]
+
+
+def test_synthesize_mcp_config_selection_priority_and_unsupported_error() -> None:
+    package_over_remote = synthesize_mcp_config(
+        McpRegistryServerDetail(
+            name="com.example/both",
+            packages=[
+                McpRegistryPackage(registry_type="nuget", identifier="Unsupported.Mcp"),
+                McpRegistryPackage(registry_type="pypi", identifier="supported-mcp"),
+            ],
+            remotes=[
+                McpRegistryRemote(
+                    transport="sse",
+                    url="https://api.example.com/sse",
+                    headers={"Authorization": "Bearer ${TOKEN}"},
+                )
+            ],
+        )
+    )
+    assert package_over_remote.mcp_servers["both"].command == "uvx"
+    assert package_over_remote.mcp_servers["both"].args == ["supported-mcp"]
+
+    sse_fallback = synthesize_mcp_config(
+        McpRegistryServerDetail(
+            name="com.example/sse-only",
+            packages=[McpRegistryPackage(registry_type="nuget", identifier="Unsupported.Mcp")],
+            remotes=[
+                McpRegistryRemote(
+                    transport="sse",
+                    url="https://api.example.com/sse",
+                    headers={"Authorization": "Bearer ${TOKEN}"},
+                )
+            ],
+        )
+    )
+    assert sse_fallback.mcp_servers["sse-only"].transport == "sse"
+    assert sse_fallback.mcp_servers["sse-only"].url == "https://api.example.com/sse"
+    assert sse_fallback.mcp_servers["sse-only"].headers == {"Authorization": "Bearer ${TOKEN}"}
+
+    with pytest.raises(InstallError, match="No supported package or remote"):
+        synthesize_mcp_config(McpRegistryServerDetail(name="com.example/empty"))

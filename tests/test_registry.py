@@ -347,3 +347,191 @@ def test_search_combines_sources_and_handles_partial_http_failure(tmp_path: Path
     assert response.results[0].name == "io.example/filesystem"
     assert len(response.warnings) == 1
     assert "GitHub" in response.warnings[0]
+
+
+def test_get_mcp_server_detail_returns_latest_active_package_and_env_vars(tmp_path: Path) -> None:
+    payload = {
+        "servers": [
+            {
+                "server": {
+                    "name": "com.example/fs",
+                    "description": "FS server",
+                    "version": "1.2.0",
+                    "packages": [
+                        {
+                            "registryType": "npm",
+                            "identifier": "@example/mcp-fs",
+                            "runtimeHint": "npx",
+                            "transport": {"type": "stdio"},
+                            "environmentVariables": [
+                                {"name": "FS_TOKEN", "isRequired": True, "isSecret": True}
+                            ],
+                        }
+                    ],
+                },
+                "_meta": {
+                    "io.modelcontextprotocol.registry/official": {
+                        "status": "active",
+                        "isLatest": True,
+                    }
+                },
+            }
+        ]
+    }
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, json=payload))
+    client = httpx.Client(transport=transport)
+    detail = RegistryService(client=client, cache_dir=tmp_path / "cache").get_mcp_server_detail(
+        "com.example/fs"
+    )
+    assert detail is not None
+    assert detail.packages[0].registry_type == "npm"
+    assert detail.packages[0].environment_variables[0].name == "FS_TOKEN"
+
+
+def test_get_mcp_server_detail_prefers_latest_active_and_ignores_non_exact(tmp_path: Path) -> None:
+    payload = {
+        "servers": [
+            {
+                "server": {
+                    "name": "com.example/fs-extra",
+                    "version": "9.0.0",
+                    "packages": [{"registryType": "npm", "identifier": "@example/fs-extra"}],
+                },
+                "_meta": {
+                    "io.modelcontextprotocol.registry/official": {
+                        "status": "active",
+                        "isLatest": True,
+                    }
+                },
+            },
+            {
+                "server": {
+                    "name": "com.example/fs",
+                    "version": "1.0.0",
+                    "packages": [{"registryType": "npm", "identifier": "@example/fs-old"}],
+                },
+                "_meta": {
+                    "io.modelcontextprotocol.registry/official": {
+                        "status": "active",
+                        "isLatest": False,
+                    }
+                },
+            },
+            {
+                "server": {
+                    "name": "com.example/fs",
+                    "version": "2.0.0",
+                    "packages": [{"registryType": "npm", "identifier": "@example/fs-dep"}],
+                },
+                "_meta": {
+                    "io.modelcontextprotocol.registry/official": {
+                        "status": "deprecated",
+                        "isLatest": True,
+                    }
+                },
+            },
+            {
+                "server": {
+                    "name": "com.example/fs",
+                    "version": "1.5.0",
+                    "packages": [{"registryType": "pypi", "identifier": "example-fs"}],
+                },
+                "_meta": {
+                    "io.modelcontextprotocol.registry/official": {
+                        "status": "active",
+                        "isLatest": True,
+                    }
+                },
+            },
+        ]
+    }
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, json=payload))
+    client = httpx.Client(transport=transport)
+    service = RegistryService(client=client, cache_dir=tmp_path / "cache")
+
+    detail = service.get_mcp_server_detail("com.example/fs")
+    assert detail is not None
+    assert detail.version == "1.5.0"
+    assert detail.packages[0].registry_type == "pypi"
+    assert detail.packages[0].identifier == "example-fs"
+    assert service.get_mcp_server_detail("com.example/missing") is None
+    assert service.get_mcp_server_detail("   ") is None
+
+
+def test_get_mcp_server_detail_parses_mixed_arguments_and_remotes(tmp_path: Path) -> None:
+    payload = {
+        "servers": [
+            {
+                "server": {
+                    "name": "com.example/complex",
+                    "description": "Complex server",
+                    "version": "0.4.0",
+                    "repository": {"url": "https://github.com/example/complex"},
+                    "packages": [
+                        {
+                            "registryType": "oci",
+                            "identifier": "ghcr.io/example/complex:0.4.0",
+                            "runtimeHint": "docker",
+                            "runtimeArguments": [
+                                "--init",
+                                {"type": "named", "name": "-e", "value": "MODE=prod"},
+                                {"type": "named", "name": "--read-only"},
+                            ],
+                            "packageArguments": [
+                                {"type": "positional", "value": "/workspace"},
+                                {"type": "positional", "default": "/fallback"},
+                                {"type": "positional", "valueHint": "optional-dir"},
+                                "--strict",
+                            ],
+                            "environmentVariables": [
+                                {
+                                    "name": "API_TOKEN",
+                                    "description": "Token",
+                                    "isRequired": True,
+                                    "isSecret": True,
+                                },
+                                {
+                                    "name": "LOG_LEVEL",
+                                    "isRequired": False,
+                                    "isSecret": False,
+                                    "default": "info",
+                                },
+                            ],
+                        }
+                    ],
+                    "remotes": [
+                        {
+                            "type": "streamable-http",
+                            "url": "https://mcp.example.com/v1",
+                            "headers": [
+                                {"name": "Authorization", "isRequired": True, "isSecret": True},
+                                {"name": "X-Env", "value": "prod"},
+                            ],
+                        }
+                    ],
+                },
+                "_meta": {
+                    "io.modelcontextprotocol.registry/official": {
+                        "status": "active",
+                        "isLatest": True,
+                    }
+                },
+            }
+        ]
+    }
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, json=payload))
+    client = httpx.Client(transport=transport)
+    detail = RegistryService(client=client, cache_dir=tmp_path / "cache").get_mcp_server_detail(
+        "com.example/complex"
+    )
+    assert detail is not None
+    assert detail.repository_url == "https://github.com/example/complex"
+    pkg = detail.packages[0]
+    assert pkg.runtime_arguments == ["--init", "-e", "MODE=prod", "--read-only"]
+    assert pkg.package_arguments == ["/workspace", "/fallback", "--strict"]
+    assert pkg.environment_variables[0].is_required is True
+    assert pkg.environment_variables[0].is_secret is True
+    assert pkg.environment_variables[1].default == "info"
+    assert detail.remotes[0].transport == "streamable-http"
+    assert detail.remotes[0].url == "https://mcp.example.com/v1"
+    assert detail.remotes[0].headers == {"Authorization": "${Authorization}", "X-Env": "prod"}
