@@ -5,6 +5,7 @@ import pytest
 from typer.testing import CliRunner
 
 from agentpm import cli
+from agentpm.adapters import CursorAdapter
 from agentpm.cli import app
 from agentpm.models import (
     BundleInstallResult,
@@ -33,6 +34,7 @@ def test_cli_help_lists_core_commands() -> None:
     assert "uninstall" in result.output
     assert "bundle" in result.output
     assert "doctor" in result.output
+    assert "rollback" in result.output
 
 
 def test_cli_validate_valid_plugin_exits_zero(tmp_path: Path) -> None:
@@ -336,3 +338,157 @@ def test_cli_bare_invocation_launches_tui(monkeypatch: pytest.MonkeyPatch) -> No
 
     assert result.exit_code == 0
     assert launched is True
+
+
+def test_cli_rollback_restores_client_backups(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = tmp_path / "mcp.json"
+    cfg.write_text(json.dumps({"mcpServers": {"new": {"command": "uvx"}}}), encoding="utf-8")
+    cfg.with_name("mcp.json.bak").write_text(
+        json.dumps({"mcpServers": {"old": {"command": "node"}}}),
+        encoding="utf-8",
+    )
+    adapter = CursorAdapter(config_path=cfg)
+    monkeypatch.setattr(
+        cli,
+        "resolve_target_adapters_with_warnings",
+        lambda *args, **kwargs: ([adapter], []),
+    )
+
+    res = runner.invoke(app, ["rollback", "--clients", "cursor", "--yes"])
+    assert res.exit_code == 0
+    assert "cursor" in res.output
+    assert list(json.loads(cfg.read_text(encoding="utf-8"))["mcpServers"].keys()) == ["old"]
+
+
+def test_cli_rollback_declines_confirmation_without_yes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = tmp_path / "mcp.json"
+    cfg.write_text(json.dumps({"mcpServers": {"new": {"command": "uvx"}}}), encoding="utf-8")
+    backup = cfg.with_name("mcp.json.bak")
+    backup.write_text(
+        json.dumps({"mcpServers": {"old": {"command": "node"}}}),
+        encoding="utf-8",
+    )
+    adapter = CursorAdapter(config_path=cfg)
+    monkeypatch.setattr(
+        cli,
+        "resolve_target_adapters_with_warnings",
+        lambda *args, **kwargs: ([adapter], []),
+    )
+
+    res = runner.invoke(app, ["rollback", "--clients", "cursor"], input="n\n")
+    assert res.exit_code == 0
+    assert "cancelled" in res.output.lower()
+    assert list(json.loads(cfg.read_text(encoding="utf-8"))["mcpServers"].keys()) == ["new"]
+    assert backup.exists()
+
+
+def test_cli_rollback_exits_nonzero_when_no_backups_found(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = tmp_path / "mcp.json"
+    cfg.write_text(json.dumps({"mcpServers": {}}), encoding="utf-8")
+    adapter = CursorAdapter(config_path=cfg)
+    monkeypatch.setattr(
+        cli,
+        "resolve_target_adapters_with_warnings",
+        lambda *args, **kwargs: ([adapter], []),
+    )
+
+    res = runner.invoke(app, ["rollback", "--clients", "cursor", "--yes"])
+    assert res.exit_code == 1
+
+
+def test_cli_rollback_restores_skills_prints_warnings_and_passes_scope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = tmp_path / "mcp.json"
+    skills_dir = tmp_path / "skills"
+    current_skill = skills_dir / "my-skill"
+    current_skill.mkdir(parents=True)
+    (current_skill / "SKILL.md").write_text(
+        "---\nname: my-skill\ndescription: new\n---\n",
+        encoding="utf-8",
+    )
+    backup_skill = skills_dir / "my-skill.bak"
+    backup_skill.mkdir(parents=True)
+    (backup_skill / "SKILL.md").write_text(
+        "---\nname: my-skill\ndescription: old\n---\n",
+        encoding="utf-8",
+    )
+
+    adapter = CursorAdapter(config_path=cfg, skills_dir=skills_dir)
+    captured: dict[str, object] = {}
+
+    def fake_resolve(
+        target_clients: list[str] | None,
+        scope: str = "global",
+    ) -> tuple[list[CursorAdapter], list[str]]:
+        captured["target_clients"] = target_clients
+        captured["scope"] = scope
+        return (
+            [adapter],
+            ["Skipping Claude Desktop (claude): does not support project scope"],
+        )
+
+    monkeypatch.setattr(cli, "resolve_target_adapters_with_warnings", fake_resolve)
+
+    res = runner.invoke(
+        app,
+        ["rollback", "--clients", "cursor,claude", "--scope", "project", "--yes"],
+    )
+    assert res.exit_code == 0
+    assert captured["target_clients"] == ["cursor", "claude"]
+    assert captured["scope"] == "project"
+    assert "Skipping Claude Desktop" in res.output
+    assert "my-skill" in res.output
+    assert "description: old" in (current_skill / "SKILL.md").read_text(encoding="utf-8")
+    assert not backup_skill.exists()
+
+
+def test_cli_rollback_partial_backups_warns_and_exits_zero(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg_cursor = tmp_path / "cursor.json"
+    cfg_cursor.write_text(json.dumps({"mcpServers": {"new": {"command": "uvx"}}}), encoding="utf-8")
+    cfg_cursor.with_name("cursor.json.bak").write_text(
+        json.dumps({"mcpServers": {"old": {"command": "node"}}}),
+        encoding="utf-8",
+    )
+    cfg_missing = tmp_path / "missing.json"
+    cfg_missing.write_text(json.dumps({"mcpServers": {}}), encoding="utf-8")
+
+    cursor_adapter = CursorAdapter(config_path=cfg_cursor)
+    missing_adapter = CursorAdapter(config_path=cfg_missing)
+    monkeypatch.setattr(
+        cli,
+        "resolve_target_adapters_with_warnings",
+        lambda *args, **kwargs: ([cursor_adapter, missing_adapter], []),
+    )
+
+    res = runner.invoke(app, ["rollback", "--yes"])
+    assert res.exit_code == 0
+    assert "cursor" in res.output
+    assert "No config or skill backups found" in res.output
+    assert list(json.loads(cfg_cursor.read_text(encoding="utf-8"))["mcpServers"].keys()) == ["old"]
+
+
+def test_cli_rollback_exits_nonzero_on_invalid_client_or_scope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_resolve(*args: object, **kwargs: object) -> tuple[list[CursorAdapter], list[str]]:
+        raise ValueError("Claude Desktop does not support project scope")
+
+    monkeypatch.setattr(cli, "resolve_target_adapters_with_warnings", fake_resolve)
+
+    res = runner.invoke(app, ["rollback", "--clients", "claude", "--scope", "project", "--yes"])
+    assert res.exit_code == 1
+    assert "Rollback failed" in res.output

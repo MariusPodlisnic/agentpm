@@ -5,8 +5,13 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
-from agentpm.adapters import ConfigFormatError, resolve_target_adapters
-from agentpm.models import BundleManifest
+from agentpm.adapters import (
+    BackupNotFoundError,
+    ConfigFormatError,
+    resolve_target_adapters,
+    resolve_target_adapters_with_warnings,
+)
+from agentpm.models import BundleManifest, InstallScope, RollbackClientResult
 from agentpm.services.bundles import (
     DEFAULT_BUNDLE_FILENAME,
     BundleError,
@@ -433,6 +438,80 @@ def doctor(
         raise typer.Exit(code=1)
 
 
+@app.command()
+def rollback(
+    clients: Annotated[
+        str | None,
+        typer.Option("--clients", help="Comma-separated clients to roll back."),
+    ] = None,
+    scope: Annotated[
+        InstallScope,
+        typer.Option("--scope", help="Config scope to roll back (global or project)."),
+    ] = "global",
+    yes: Annotated[
+        bool,
+        typer.Option("--yes", "-y", help="Confirm rollback without prompting."),
+    ] = False,
+) -> None:
+    target_clients = _parse_client_list(clients)
+    try:
+        adapters, warnings = resolve_target_adapters_with_warnings(
+            target_clients,
+            scope=scope,
+        )
+    except ValueError as exc:
+        console.print(f"[red]Rollback failed: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    for warning in warnings:
+        console.print(f"[yellow]Warning: {warning}[/yellow]")
+
+    if not adapters:
+        console.print("[red]No matching clients found to roll back.[/red]")
+        raise typer.Exit(code=1)
+
+    if not yes:
+        client_names = ", ".join(adapter.client_name for adapter in adapters)
+        confirmed = typer.confirm(
+            f"Restore .bak config and skill backups for {client_names} ({scope} scope)?",
+            default=False,
+        )
+        if not confirmed:
+            console.print("[yellow]Rollback cancelled.[/yellow]")
+            return
+
+    results: list[RollbackClientResult] = []
+    missing_messages: list[str] = []
+    for adapter in adapters:
+        try:
+            results.append(adapter.rollback())
+        except BackupNotFoundError as exc:
+            missing_messages.append(str(exc))
+        except (ConfigFormatError, OSError, ValueError) as exc:
+            console.print(f"[red]Rollback failed: {exc}[/red]")
+            raise typer.Exit(code=1) from exc
+
+    if not results:
+        for message in missing_messages:
+            console.print(f"[red]{message}[/red]")
+        if not missing_messages:
+            console.print("[red]No config or skill backups found.[/red]")
+        raise typer.Exit(code=1)
+
+    for message in missing_messages:
+        console.print(f"[yellow]{message}[/yellow]")
+
+    table = Table(title=f"Rollback Summary ({scope})")
+    table.add_column("Client", style="cyan", no_wrap=True)
+    table.add_column("Restored Config", style="green")
+    table.add_column("Restored Skills", style="yellow")
+    for item in results:
+        config_cell = str(item.restored_config) if item.restored_config is not None else "none"
+        skills_cell = ", ".join(item.restored_skills) if item.restored_skills else "none"
+        table.add_row(item.client, config_cell, skills_cell)
+    console.print(table)
+
+
 __all__: list[str] = [
     "app",
     "bundle_app",
@@ -443,6 +522,7 @@ __all__: list[str] = [
     "doctor",
     "install",
     "main",
+    "rollback",
     "search",
     "uninstall",
     "validate",
