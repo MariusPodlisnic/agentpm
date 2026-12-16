@@ -785,3 +785,173 @@ def test_cli_install_curated_bundle_short_name_routes_through_preview_and_confir
     installed_data = json.loads(cursor_cfg.read_text(encoding="utf-8"))
     assert "filesystem" in installed_data["mcpServers"]
     assert "memory" in installed_data["mcpServers"]
+
+
+def test_cli_bundle_commands_support_scope_write_secrets_verify_and_notes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured_install: list[dict[str, object]] = []
+
+    def fake_install_bundle(
+        source: str,
+        target_clients: list[str] | None = None,
+        preview: object = None,
+        confirm: object = None,
+        secret_prompt: object = None,
+        scope: str = "global",
+        write_secrets: bool | None = None,
+    ) -> BundleInstallResult:
+        _ = (preview, confirm, secret_prompt)
+        captured_install.append(
+            {
+                "source": source,
+                "target_clients": target_clients,
+                "scope": scope,
+                "write_secrets": write_secrets,
+            }
+        )
+        return BundleInstallResult(
+            name="unity-stack",
+            scope="project",
+            synced_servers=["unity-bridge"],
+            synced_skills=["shader-debug"],
+            synced_clients=["cursor"],
+            post_install_notes=["Enable Unity MCP Bridge in Preferences."],
+            warnings=["Add '.agentpm/' to .gitignore"],
+        )
+
+    monkeypatch.setattr(cli, "install_bundle", fake_install_bundle)
+    doctor_calls: list[list[str] | None] = []
+
+    def fake_doctor(target_clients: list[str] | None = None) -> DoctorReport:
+        doctor_calls.append(target_clients)
+        return DoctorReport(
+            checks=[
+                DiagnosticCheck(
+                    category="MCP Server",
+                    target="cursor / unity-bridge",
+                    status="pass",
+                    detail="ok",
+                )
+            ]
+        )
+
+    monkeypatch.setattr(cli, "run_doctor", fake_doctor)
+
+    bundle_res = runner.invoke(
+        app,
+        [
+            "bundle",
+            "install",
+            "unity-stack.json",
+            "--to",
+            "cursor",
+            "--scope",
+            "project",
+            "--verify",
+        ],
+    )
+    assert bundle_res.exit_code == 0
+    assert captured_install[-1] == {
+        "source": "unity-stack.json",
+        "target_clients": ["cursor"],
+        "scope": "project",
+        "write_secrets": False,
+    }
+    assert "shader-debug" in bundle_res.output
+    assert "Enable Unity MCP Bridge in Preferences." in bundle_res.output
+    assert "Add '.agentpm/' to .gitignore" in bundle_res.output
+    assert doctor_calls == [["cursor"]]
+
+    curated_res = runner.invoke(
+        app,
+        ["install", "starter-mcp", "--to", "cursor", "--scope", "project", "--write-secrets"],
+    )
+    assert curated_res.exit_code == 0
+    assert captured_install[-1] == {
+        "source": "starter-mcp",
+        "target_clients": ["cursor"],
+        "scope": "project",
+        "write_secrets": True,
+    }
+
+    export_calls: list[dict[str, object]] = []
+    output_file = tmp_path / "project-bundle.json"
+
+    def fake_resolve_with_warnings(
+        target_clients: list[str] | None,
+        scope: str = "global",
+    ) -> tuple[list[CursorAdapter], list[str]]:
+        assert scope == "project"
+        return [], ["Skipping Claude Desktop (claude): does not support project scope"]
+
+    def fake_export(
+        clients: object,
+        name: str,
+        output_path: Path,
+        scope: str = "global",
+    ) -> BundleManifest:
+        _ = clients
+        export_calls.append({"name": name, "output_path": output_path, "scope": scope})
+        return BundleManifest(name=name)
+
+    monkeypatch.setattr(cli, "resolve_target_adapters_with_warnings", fake_resolve_with_warnings)
+    monkeypatch.setattr(cli, "export_bundle", fake_export)
+    export_res = runner.invoke(
+        app,
+        [
+            "bundle",
+            "export",
+            "--name",
+            "proj-pack",
+            "--output",
+            str(output_file),
+            "--scope",
+            "project",
+        ],
+    )
+    assert export_res.exit_code == 0
+    assert "Skipping Claude Desktop" in export_res.output
+    assert export_calls == [{"name": "proj-pack", "output_path": output_file, "scope": "project"}]
+
+    use_calls: list[tuple[str, str]] = []
+
+    def fake_activate(name: str, scope: str = "global") -> BundleSwitchResult:
+        use_calls.append((name, scope))
+        return BundleSwitchResult(
+            active_bundle=name,
+            deactivated_bundles=[],
+            updated_clients=["cursor"],
+        )
+
+    monkeypatch.setattr(cli, "activate_bundle", fake_activate)
+    use_res = runner.invoke(app, ["bundle", "use", "unity-stack", "--scope", "project"])
+    assert use_res.exit_code == 0
+    assert use_calls == [("unity-stack", "project")]
+
+    list_calls: list[str] = []
+
+    def fake_list_bundles(scope: str = "global") -> BundleLock:
+        list_calls.append(scope)
+        return BundleLock(
+            active_bundle="unity-stack",
+            bundles={
+                "unity-stack": BundleLockEntry(
+                    name="unity-stack",
+                    source="unity.json",
+                    active=True,
+                    scope="project",
+                    clients=["cursor"],
+                    server_names=["unity-bridge"],
+                    skill_names=["shader-debug"],
+                )
+            },
+        )
+
+    monkeypatch.setattr(cli, "list_bundles", fake_list_bundles)
+    list_res = runner.invoke(app, ["bundle", "list", "--scope", "project"])
+    assert list_res.exit_code == 0
+    assert list_calls == ["project"]
+    assert "unity-stack" in list_res.output
+    assert "project" in list_res.output

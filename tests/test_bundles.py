@@ -4,7 +4,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from agentpm.adapters import ClaudeAdapter, CursorAdapter
+from agentpm.adapters import ClaudeAdapter, CursorAdapter, VsCodeAdapter
 from agentpm.models import BundleManifest
 from agentpm.services.bundles import (
     BundleNotFoundError,
@@ -18,6 +18,7 @@ from agentpm.services.bundles import (
     list_bundles,
     load_curated_bundles,
 )
+from agentpm.services.installer import PluginInstaller
 
 
 def create_local_plugin(root: Path, name: str) -> Path:
@@ -408,3 +409,373 @@ def test_is_curated_bundle_name_handles_packaged_local_and_rejects_paths_and_url
     )
     assert is_curated_bundle_name("local-pack") is True
     assert fetch_bundle("local-pack").name == "local-pack"
+
+
+def test_bundle_switch_swaps_skills_and_preserves_shared_standalone_skills(
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "repo"
+    project.mkdir()
+    skill_a = tmp_path / "skill-a"
+    skill_shared = tmp_path / "skill-shared"
+    for folder, sname in ((skill_a, "skill-a"), (skill_shared, "skill-shared")):
+        folder.mkdir()
+        (folder / "SKILL.md").write_text(
+            f"---\nname: {sname}\ndescription: Desc for {sname}.\n---\n",
+            encoding="utf-8",
+        )
+
+    cursor = CursorAdapter(scope="project", project_dir=project, home_dir=tmp_path)
+    installer = PluginInstaller(scope="project", project_dir=project)
+    installer.install(str(skill_shared), adapters=[cursor])
+
+    bundle_a = tmp_path / "a.json"
+    bundle_a.write_text(
+        json.dumps(
+            {
+                "name": "pack-a",
+                "skill_sources": [
+                    {"name": "skill-a", "source": str(skill_a)},
+                    {"name": "skill-shared", "source": str(skill_shared)},
+                ],
+                "post_install_notes": ["Enable local bridge in settings."],
+            }
+        ),
+        encoding="utf-8",
+    )
+    bundle_b = tmp_path / "b.json"
+    bundle_b.write_text(json.dumps({"name": "pack-b"}), encoding="utf-8")
+
+    res_a = install_bundle(
+        str(bundle_a),
+        adapters=[cursor],
+        confirm=lambda _: True,
+        scope="project",
+        project_dir=project,
+    )
+    assert res_a.scope == "project"
+    assert set(res_a.synced_skills) == {"skill-a", "skill-shared"}
+    assert res_a.post_install_notes == ["Enable local bridge in settings."]
+    assert (project / ".cursor" / "skills" / "skill-a" / "SKILL.md").is_file()
+    assert (project / ".cursor" / "skills" / "skill-shared" / "SKILL.md").is_file()
+    assert list(installer.read_state().plugins.keys()) == ["skill-shared"]
+
+    lock_a = list_bundles(scope="project", project_dir=project)
+    assert lock_a.active_bundle == "pack-a"
+    entry_a = lock_a.bundles["pack-a"]
+    assert entry_a.scope == "project"
+    assert set(entry_a.skill_names) == {"skill-a", "skill-shared"}
+    assert entry_a.skill_paths["skill-a"].is_dir()
+    assert (project / ".agentpm" / "plugins") in entry_a.skill_paths["skill-a"].parents
+
+    install_bundle(
+        str(bundle_b),
+        adapters=[cursor],
+        confirm=lambda _: True,
+        scope="project",
+        project_dir=project,
+    )
+    assert not (project / ".cursor" / "skills" / "skill-a").exists()
+    assert (project / ".cursor" / "skills" / "skill-shared" / "SKILL.md").is_file()
+
+    activate_bundle("pack-a", adapters=[cursor], scope="project", project_dir=project)
+    assert (project / ".cursor" / "skills" / "skill-a" / "SKILL.md").is_file()
+    assert (project / ".cursor" / "skills" / "skill-shared" / "SKILL.md").is_file()
+
+    deactivate_bundle("pack-a", adapters=[cursor], scope="project", project_dir=project)
+    assert not (project / ".cursor" / "skills" / "skill-a").exists()
+    assert (project / ".cursor" / "skills" / "skill-shared" / "SKILL.md").is_file()
+
+
+def test_install_bundle_project_scope_uses_env_refs_without_prompting(
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "repo"
+    project.mkdir()
+    skill_dir = tmp_path / "shader-skill"
+    skill_dir.mkdir()
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: shader-skill\ndescription: Shader debug skill.\n---\n",
+        encoding="utf-8",
+    )
+
+    bundle_file = tmp_path / "stack.json"
+    bundle_file.write_text(
+        json.dumps(
+            {
+                "name": "unity-stack",
+                "skill_sources": [{"name": "shader-skill", "source": str(skill_dir)}],
+                "mcp_servers": {
+                    "unity-bridge": {
+                        "name": "unity-bridge",
+                        "transport": "stdio",
+                        "command": "uvx",
+                        "args": ["unity-mcp"],
+                        "required_env": ["UNITY_TOKEN"],
+                    },
+                    "remote-docs": {
+                        "name": "remote-docs",
+                        "transport": "streamable-http",
+                        "url": "https://docs.example.com/mcp",
+                        "headers": {"Authorization": "Bearer ${DOCS_KEY}"},
+                        "required_env": ["DOCS_KEY"],
+                    },
+                },
+                "required_env": ["UNITY_TOKEN", "DOCS_KEY"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    empty_bundle = tmp_path / "empty.json"
+    empty_bundle.write_text(json.dumps({"name": "idle-stack"}), encoding="utf-8")
+
+    cursor = CursorAdapter(scope="project", project_dir=project, home_dir=tmp_path)
+    vscode = VsCodeAdapter(scope="project", project_dir=project, home_dir=tmp_path)
+
+    def fail_if_prompted(_: str, key: str) -> str:
+        raise AssertionError(f"Should not prompt for secret {key} in project env-ref mode")
+
+    result = install_bundle(
+        str(bundle_file),
+        adapters=[cursor, vscode],
+        confirm=lambda _: True,
+        secret_prompt=fail_if_prompted,
+        scope="project",
+        project_dir=project,
+    )
+    assert result.scope == "project"
+    assert set(result.synced_clients) == {"cursor", "vscode"}
+
+    cursor_cfg = json.loads((project / ".cursor" / "mcp.json").read_text(encoding="utf-8"))
+    assert cursor_cfg["mcpServers"]["unity-bridge"]["env"] == {"UNITY_TOKEN": "${UNITY_TOKEN}"}
+    assert cursor_cfg["mcpServers"]["remote-docs"]["headers"] == {
+        "Authorization": "Bearer ${DOCS_KEY}"
+    }
+
+    vscode_cfg = json.loads((project / ".vscode" / "mcp.json").read_text(encoding="utf-8"))
+    assert vscode_cfg["servers"]["unity-bridge"]["env"] == {"UNITY_TOKEN": "${env:UNITY_TOKEN}"}
+    assert vscode_cfg["servers"]["remote-docs"]["headers"] == {
+        "Authorization": "Bearer ${env:DOCS_KEY}"
+    }
+
+    install_bundle(
+        str(empty_bundle),
+        adapters=[cursor, vscode],
+        confirm=lambda _: True,
+        scope="project",
+        project_dir=project,
+    )
+    activate_bundle("unity-stack", adapters=[cursor, vscode], scope="project", project_dir=project)
+
+    cursor_after = json.loads((project / ".cursor" / "mcp.json").read_text(encoding="utf-8"))
+    vscode_after = json.loads((project / ".vscode" / "mcp.json").read_text(encoding="utf-8"))
+    assert cursor_after["mcpServers"]["unity-bridge"]["env"] == {"UNITY_TOKEN": "${UNITY_TOKEN}"}
+    assert vscode_after["servers"]["unity-bridge"]["env"] == {"UNITY_TOKEN": "${env:UNITY_TOKEN}"}
+
+    secret_result = install_bundle(
+        str(bundle_file),
+        adapters=[cursor],
+        confirm=lambda _: True,
+        secret_prompt=lambda _, key: f"secret-{key}",
+        scope="project",
+        project_dir=project,
+        write_secrets=True,
+    )
+    assert not secret_result.cancelled
+    cursor_literal = json.loads((project / ".cursor" / "mcp.json").read_text(encoding="utf-8"))
+    assert cursor_literal["mcpServers"]["unity-bridge"]["env"] == {
+        "UNITY_TOKEN": "secret-UNITY_TOKEN"
+    }
+
+
+def test_install_bundle_persists_prerequisites_port_checks_and_post_install_notes(
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "repo"
+    project.mkdir()
+    bundle_file = tmp_path / "blender.json"
+    bundle_file.write_text(
+        json.dumps(
+            {
+                "name": "blender-stack",
+                "prerequisites": [
+                    {
+                        "command": "uvx",
+                        "install_hint": "Install uv via astral.sh",
+                        "required": True,
+                    },
+                    {
+                        "command": "blender",
+                        "install_hint": "Install Blender 4.x",
+                        "required": False,
+                    },
+                ],
+                "port_checks": [
+                    {
+                        "name": "Blender MCP Bridge",
+                        "host": "127.0.0.1",
+                        "port": 9876,
+                        "hint": "Enable the BlenderMCP addon in Preferences",
+                    }
+                ],
+                "post_install_notes": [
+                    "Start Blender and enable the MCP server addon on port 9876."
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    cursor = CursorAdapter(scope="project", project_dir=project, home_dir=tmp_path)
+    res = install_bundle(
+        str(bundle_file),
+        adapters=[cursor],
+        confirm=lambda _: True,
+        scope="project",
+        project_dir=project,
+    )
+    assert res.post_install_notes == [
+        "Start Blender and enable the MCP server addon on port 9876."
+    ]
+
+    lock = list_bundles(scope="project", project_dir=project)
+    entry = lock.bundles["blender-stack"]
+    assert len(entry.prerequisites) == 2
+    assert entry.prerequisites[0].command == "uvx"
+    assert entry.prerequisites[0].install_hint == "Install uv via astral.sh"
+    assert entry.prerequisites[1].required is False
+    assert len(entry.port_checks) == 1
+    assert entry.port_checks[0].port == 9876
+    assert entry.port_checks[0].hint == "Enable the BlenderMCP addon in Preferences"
+
+
+def test_export_bundle_project_scope_exports_servers_and_standalone_skill_sources(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    project = tmp_path / "repo"
+    project.mkdir()
+
+    standalone_skill = fake_home / "skills" / "shader-helper"
+    standalone_skill.mkdir(parents=True)
+    (standalone_skill / "SKILL.md").write_text(
+        "---\nname: shader-helper\ndescription: Helps debug shaders.\n---\n",
+        encoding="utf-8",
+    )
+
+    cursor = CursorAdapter(scope="project", project_dir=project, home_dir=fake_home)
+    vscode = VsCodeAdapter(scope="project", project_dir=project, home_dir=fake_home)
+    PluginInstaller(scope="project", project_dir=project).install(
+        str(standalone_skill),
+        adapters=[cursor, vscode],
+    )
+
+    cursor.upsert_servers(
+        {
+            "studio-mcp": {
+                "command": str(fake_home / ".local" / "bin" / "studio-mcp"),
+                "args": ["--root", "/Users/alice/work"],
+                "env": {"STUDIO_API_KEY": "super-secret-value"},
+            }
+        }
+    )
+    vscode.upsert_servers(
+        {
+            "studio-remote": {
+                "type": "streamable-http",
+                "url": "https://studio.example.com/mcp",
+                "headers": {"Authorization": "${env:STUDIO_TOKEN}"},
+            }
+        }
+    )
+
+    output_file = tmp_path / "exported-project-bundle.json"
+    exported = export_bundle(
+        clients=[cursor, vscode],
+        name="studio-pack",
+        output_path=output_file,
+        scope="project",
+        project_dir=project,
+    )
+
+    raw_text = output_file.read_text(encoding="utf-8")
+    assert "super-secret-value" not in raw_text
+    assert "/Users/alice" not in raw_text
+    assert str(fake_home) not in raw_text
+
+    assert "studio-mcp" in exported.mcp_servers
+    assert "studio-remote" in exported.mcp_servers
+    assert exported.mcp_servers["studio-mcp"].command == "${HOME}/.local/bin/studio-mcp"
+    assert set(exported.required_env) == {"Authorization", "STUDIO_API_KEY"}
+    assert "shader-helper" in exported.skills
+    assert any(
+        entry.name == "shader-helper" and entry.source == "${HOME}/skills/shader-helper"
+        for entry in exported.skill_sources
+    )
+
+
+def test_reinstall_active_bundle_reconciles_dropped_skills_and_project_warnings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    project = tmp_path / "repo"
+    project.mkdir()
+    (project / ".cursor").mkdir()
+
+    skill_old = tmp_path / "skill-old"
+    skill_new = tmp_path / "skill-new"
+    for folder, sname in ((skill_old, "skill-old"), (skill_new, "skill-new")):
+        folder.mkdir()
+        (folder / "SKILL.md").write_text(
+            f"---\nname: {sname}\ndescription: Desc for {sname}.\n---\n",
+            encoding="utf-8",
+        )
+
+    bundle_file = tmp_path / "pack.json"
+    bundle_file.write_text(
+        json.dumps(
+            {
+                "name": "evo-pack",
+                "skill_sources": [{"name": "skill-old", "source": str(skill_old)}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    first = install_bundle(
+        str(bundle_file),
+        target_clients=["cursor", "claude"],
+        confirm=lambda _: True,
+        scope="project",
+        project_dir=project,
+    )
+    assert first.synced_clients == ["cursor"]
+    assert (project / ".cursor" / "skills" / "skill-old" / "SKILL.md").is_file()
+    assert any("Claude Desktop" in w for w in first.warnings)
+    assert any(".agentpm/" in w for w in first.warnings)
+
+    bundle_file.write_text(
+        json.dumps(
+            {
+                "name": "evo-pack",
+                "skill_sources": [{"name": "skill-new", "source": str(skill_new)}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    second = install_bundle(
+        str(bundle_file),
+        target_clients=["cursor"],
+        confirm=lambda _: True,
+        scope="project",
+        project_dir=project,
+    )
+    assert second.synced_skills == ["skill-new"]
+    assert not (project / ".cursor" / "skills" / "skill-old").exists()
+    assert (project / ".cursor" / "skills" / "skill-new" / "SKILL.md").is_file()
+    assert not (project / ".agentpm" / "plugins" / "bundle--evo-pack--skill-old").exists()

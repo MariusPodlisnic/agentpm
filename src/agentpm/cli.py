@@ -92,6 +92,22 @@ def _preview_bundle(bundle: BundleManifest) -> None:
         plugin_names = ", ".join(plugin.name for plugin in bundle.plugins)
         console.print(f"[cyan]Plugins:[/cyan] {plugin_names}")
 
+    skill_names = (
+        [entry.name for entry in bundle.skill_sources]
+        if bundle.skill_sources
+        else bundle.skills
+    )
+    if skill_names:
+        console.print(f"[cyan]Skills:[/cyan] {', '.join(skill_names)}")
+
+    if bundle.prerequisites:
+        prereqs = ", ".join(prereq.command for prereq in bundle.prerequisites)
+        console.print(f"[cyan]Prerequisites:[/cyan] {prereqs}")
+
+    if bundle.port_checks:
+        ports = ", ".join(f"{chk.name} ({chk.host}:{chk.port})" for chk in bundle.port_checks)
+        console.print(f"[cyan]Port Checks:[/cyan] {ports}")
+
     if bundle.required_env:
         console.print(f"[yellow]Required env vars:[/yellow] {', '.join(bundle.required_env)}")
 
@@ -148,16 +164,32 @@ def _run_bundle_install(
     source: str,
     target_clients: list[str] | None,
     *,
+    scope: InstallScope = "global",
+    write_secrets: bool = False,
     verify: bool = False,
 ) -> None:
+    effective_write_secrets: bool | None = (
+        True if write_secrets else (False if scope == "project" else None)
+    )
     try:
-        result = install_bundle(
-            source,
-            target_clients=target_clients,
-            preview=_preview_bundle,
-            confirm=_confirm_bundle_install,
-            secret_prompt=_prompt_secret_env,
-        )
+        if scope == "global" and not write_secrets:
+            result = install_bundle(
+                source,
+                target_clients=target_clients,
+                preview=_preview_bundle,
+                confirm=_confirm_bundle_install,
+                secret_prompt=_prompt_secret_env,
+            )
+        else:
+            result = install_bundle(
+                source,
+                target_clients=target_clients,
+                preview=_preview_bundle,
+                confirm=_confirm_bundle_install,
+                secret_prompt=_prompt_secret_env,
+                scope=scope,
+                write_secrets=effective_write_secrets,
+            )
     except (BundleError, InstallError, ConfigFormatError, ValueError) as exc:
         console.print(f"[red]Bundle install failed: {exc}[/red]")
         raise typer.Exit(code=1) from exc
@@ -169,9 +201,14 @@ def _run_bundle_install(
     summary = Table(title=f"Installed Bundle: {result.name}")
     summary.add_column("Field", style="cyan", no_wrap=True)
     summary.add_column("Value", style="green")
+    summary.add_row("Scope", result.scope)
     summary.add_row(
         "MCP Servers",
         ", ".join(result.synced_servers) if result.synced_servers else "none",
+    )
+    summary.add_row(
+        "Skills",
+        ", ".join(result.synced_skills) if result.synced_skills else "none",
     )
     summary.add_row(
         "Synced Clients",
@@ -183,6 +220,14 @@ def _run_bundle_install(
             ", ".join(str(path) for path in result.backups.values()),
         )
     console.print(summary)
+
+    for warning in result.warnings:
+        console.print(f"[yellow]Warning: {warning}[/yellow]")
+
+    if result.post_install_notes:
+        console.print("[cyan]Post-install notes:[/cyan]")
+        for note in result.post_install_notes:
+            console.print(f"  - {note}")
 
     if verify:
         _run_verify(result.synced_clients, target_clients)
@@ -306,7 +351,13 @@ def install(
 ) -> None:
     target_clients = _parse_client_list(to)
     if not Path(name).expanduser().exists() and is_curated_bundle_name(name):
-        _run_bundle_install(name, target_clients=target_clients, verify=verify)
+        _run_bundle_install(
+            name,
+            target_clients=target_clients,
+            scope=scope,
+            write_secrets=write_secrets,
+            verify=verify,
+        )
         return
 
     effective_write_secrets: bool | None = (
@@ -457,10 +508,24 @@ def bundle_export(
         str | None,
         typer.Option("--clients", help="Comma-separated clients to export from."),
     ] = None,
+    scope: Annotated[
+        InstallScope,
+        typer.Option("--scope", help="Install scope (global or project)."),
+    ] = "global",
 ) -> None:
+    parsed_clients = _parse_client_list(clients)
     try:
-        adapters = resolve_target_adapters(_parse_client_list(clients))
-        bundle = export_bundle(adapters, name, output)
+        if scope == "global":
+            adapters = resolve_target_adapters(parsed_clients)
+            bundle = export_bundle(adapters, name, output)
+        else:
+            adapters, warnings = resolve_target_adapters_with_warnings(
+                parsed_clients,
+                scope=scope,
+            )
+            for warning in warnings:
+                console.print(f"[yellow]Warning: {warning}[/yellow]")
+            bundle = export_bundle(adapters, name, output, scope=scope)
     except (BundleError, ConfigFormatError, ValueError) as exc:
         console.print(f"[red]Bundle export failed: {exc}[/red]")
         raise typer.Exit(code=1) from exc
@@ -468,9 +533,11 @@ def bundle_export(
     summary = Table(title=f"Exported Bundle: {bundle.name}")
     summary.add_column("Field", style="cyan", no_wrap=True)
     summary.add_column("Value", style="green")
+    summary.add_row("Scope", scope)
     summary.add_row("Output File", str(output))
     summary.add_row("MCP Servers", str(len(bundle.mcp_servers)))
     summary.add_row("Plugins", str(len(bundle.plugins)))
+    summary.add_row("Skills", str(len(bundle.skill_sources) or len(bundle.skills)))
     summary.add_row(
         "Required Env",
         ", ".join(bundle.required_env) if bundle.required_env else "none",
@@ -491,8 +558,32 @@ def bundle_install(
             help="Comma-separated target clients (e.g. cursor,claude,antigravity).",
         ),
     ] = None,
+    scope: Annotated[
+        InstallScope,
+        typer.Option("--scope", help="Install scope (global or project)."),
+    ] = "global",
+    write_secrets: Annotated[
+        bool,
+        typer.Option(
+            "--write-secrets",
+            help="Write resolved env secrets directly into client configs.",
+        ),
+    ] = False,
+    verify: Annotated[
+        bool,
+        typer.Option(
+            "--verify",
+            help="Run agentpm doctor verification after install.",
+        ),
+    ] = False,
 ) -> None:
-    _run_bundle_install(source, target_clients=_parse_client_list(to))
+    _run_bundle_install(
+        source,
+        target_clients=_parse_client_list(to),
+        scope=scope,
+        write_secrets=write_secrets,
+        verify=verify,
+    )
 
 
 @bundle_app.command("use")
@@ -501,9 +592,13 @@ def bundle_use(
         str,
         typer.Argument(help="Installed bundle name to activate."),
     ],
+    scope: Annotated[
+        InstallScope,
+        typer.Option("--scope", help="Install scope (global or project)."),
+    ] = "global",
 ) -> None:
     try:
-        result = activate_bundle(name)
+        result = activate_bundle(name) if scope == "global" else activate_bundle(name, scope=scope)
     except (BundleError, ConfigFormatError, ValueError) as exc:
         console.print(f"[red]Bundle switch failed: {exc}[/red]")
         raise typer.Exit(code=1) from exc
@@ -511,6 +606,7 @@ def bundle_use(
     summary = Table(title=f"Active Bundle: {result.active_bundle}")
     summary.add_column("Field", style="cyan", no_wrap=True)
     summary.add_column("Value", style="green")
+    summary.add_row("Scope", scope)
     summary.add_row(
         "Deactivated",
         ", ".join(result.deactivated_bundles) if result.deactivated_bundles else "none",
@@ -523,22 +619,35 @@ def bundle_use(
 
 
 @bundle_app.command("list")
-def bundle_list() -> None:
-    lock = list_bundles()
+def bundle_list(
+    scope: Annotated[
+        InstallScope,
+        typer.Option("--scope", help="Install scope (global or project)."),
+    ] = "global",
+) -> None:
+    try:
+        lock = list_bundles() if scope == "global" else list_bundles(scope=scope)
+    except ValueError as exc:
+        console.print(f"[red]Bundle list failed: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
     if not lock.bundles:
         console.print("[yellow]No bundles installed.[/yellow]")
         return
 
     table = Table(title="Installed Bundles")
     table.add_column("Name", style="cyan")
+    table.add_column("Scope", style="blue", no_wrap=True)
     table.add_column("Status", style="magenta", no_wrap=True)
     table.add_column("Servers", style="green")
+    table.add_column("Skills", style="cyan")
     table.add_column("Clients", style="yellow")
     for entry in lock.bundles.values():
         status = "active" if entry.active else "inactive"
         servers = ", ".join(entry.server_names) if entry.server_names else "none"
+        skills = ", ".join(entry.skill_names) if entry.skill_names else "none"
         clients = ", ".join(entry.clients) if entry.clients else "none"
-        table.add_row(entry.name, status, servers, clients)
+        table.add_row(entry.name, entry.scope, status, servers, skills, clients)
     console.print(table)
 
 

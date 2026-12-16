@@ -377,6 +377,24 @@ class BundlePluginEntry(BaseModel):
     skills: list[str] = Field(default_factory=list)
 
 
+class BundlePrerequisite(BaseModel):
+    command: str
+    install_hint: str = ""
+    required: bool = True
+
+
+class BundlePortCheck(BaseModel):
+    name: str
+    host: str = "127.0.0.1"
+    port: int
+    hint: str = ""
+
+
+class BundleSkillEntry(BaseModel):
+    name: str
+    source: str
+
+
 class BundleManifest(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="allow")
 
@@ -389,17 +407,26 @@ class BundleManifest(BaseModel):
     description: str = ""
     plugins: list[BundlePluginEntry] = Field(default_factory=list)
     skills: list[str] = Field(default_factory=list)
+    skill_sources: list[BundleSkillEntry] = Field(default_factory=list)
     mcp_servers: dict[str, BundleMcpServer] = Field(default_factory=dict)
     required_env: list[str] = Field(default_factory=list)
+    prerequisites: list[BundlePrerequisite] = Field(default_factory=list)
+    port_checks: list[BundlePortCheck] = Field(default_factory=list)
+    post_install_notes: list[str] = Field(default_factory=list)
 
 
 class BundleLockEntry(BaseModel):
     name: str
     source: str
     active: bool = False
+    scope: InstallScope = "global"
     clients: list[str] = Field(default_factory=list)
     server_names: list[str] = Field(default_factory=list)
     plugin_names: list[str] = Field(default_factory=list)
+    skill_names: list[str] = Field(default_factory=list)
+    skill_paths: dict[str, Path] = Field(default_factory=dict)
+    prerequisites: list[BundlePrerequisite] = Field(default_factory=list)
+    port_checks: list[BundlePortCheck] = Field(default_factory=list)
     servers: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
 
@@ -411,10 +438,14 @@ class BundleLock(BaseModel):
 class BundleInstallResult(BaseModel):
     name: str
     cancelled: bool = False
+    scope: InstallScope = "global"
     installed_plugins: list[str] = Field(default_factory=list)
     synced_servers: list[str] = Field(default_factory=list)
+    synced_skills: list[str] = Field(default_factory=list)
     synced_clients: list[str] = Field(default_factory=list)
     backups: dict[str, Path] = Field(default_factory=dict)
+    post_install_notes: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
 
 
 class BundleSwitchResult(BaseModel):
@@ -459,6 +490,9 @@ __all__: list[str] = [
     "BundleManifest",
     "BundleMcpServer",
     "BundlePluginEntry",
+    "BundlePortCheck",
+    "BundlePrerequisite",
+    "BundleSkillEntry",
     "BundleSwitchResult",
     "CuratedBundle",
     "DiagnosticCheck",
