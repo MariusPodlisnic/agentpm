@@ -5,6 +5,8 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
+from agentpm.adapters import ConfigFormatError
+from agentpm.services.installer import InstallError, install_plugin, uninstall_plugin
 from agentpm.services.registry import search_registry
 from agentpm.services.validator import validate_plugin
 
@@ -14,6 +16,22 @@ app = typer.Typer(
     no_args_is_help=True,
 )
 console = Console()
+
+
+def _parse_client_list(raw_clients: str | None) -> list[str] | None:
+    if raw_clients is None:
+        return None
+    clients = [client.strip() for client in raw_clients.split(",") if client.strip()]
+    return clients if clients else None
+
+
+def _prompt_secret_env(server_name: str, env_key: str) -> str:
+    return str(
+        typer.prompt(
+            f"Enter secret value for {env_key} (server '{server_name}')",
+            hide_input=True,
+        )
+    )
 
 
 @app.callback()
@@ -87,4 +105,91 @@ def search(
         raise typer.Exit(code=1)
 
 
-__all__: list[str] = ["app", "main", "search", "validate"]
+@app.command()
+def install(
+    name: Annotated[
+        str,
+        typer.Argument(help="Local plugin path, Git URL, gh:owner/repo, or registry name."),
+    ],
+    to: Annotated[
+        str | None,
+        typer.Option(
+            "--to",
+            help="Comma-separated target clients (e.g. cursor,claude,antigravity).",
+        ),
+    ] = None,
+) -> None:
+    target_clients = _parse_client_list(to)
+    try:
+        result = install_plugin(
+            name,
+            target_clients=target_clients,
+            secret_prompt=_prompt_secret_env,
+        )
+    except (InstallError, ConfigFormatError, ValueError) as exc:
+        console.print(f"[red]Install failed: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    summary = Table(title=f"Installed Plugin: {result.name}")
+    summary.add_column("Field", style="cyan", no_wrap=True)
+    summary.add_column("Value", style="green")
+    summary.add_row("Plugin Root", str(result.install_path))
+    summary.add_row("Plugin Data", str(result.data_path))
+    summary.add_row(
+        "MCP Servers",
+        ", ".join(result.synced_servers) if result.synced_servers else "none",
+    )
+    summary.add_row(
+        "Synced Clients",
+        ", ".join(result.synced_clients) if result.synced_clients else "none",
+    )
+    if result.backups:
+        summary.add_row(
+            "Backups",
+            ", ".join(str(path) for path in result.backups.values()),
+        )
+    console.print(summary)
+
+
+@app.command()
+def uninstall(
+    name: Annotated[
+        str,
+        typer.Argument(help="Installed plugin name to remove."),
+    ],
+    from_clients: Annotated[
+        str | None,
+        typer.Option(
+            "--from",
+            help="Comma-separated target clients to remove MCP servers from.",
+        ),
+    ] = None,
+) -> None:
+    target_clients = _parse_client_list(from_clients)
+    try:
+        result = uninstall_plugin(name, target_clients=target_clients)
+    except (InstallError, ConfigFormatError, ValueError) as exc:
+        console.print(f"[red]Uninstall failed: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    summary = Table(title=f"Uninstalled Plugin: {result.name}")
+    summary.add_column("Field", style="cyan", no_wrap=True)
+    summary.add_column("Value", style="green")
+    summary.add_row("Files Removed", "yes" if result.removed_files else "no")
+    if result.removed_servers:
+        removed_desc = ", ".join(
+            f"{client}: {', '.join(servers)}"
+            for client, servers in result.removed_servers.items()
+        )
+        summary.add_row("Removed Servers", removed_desc)
+    else:
+        summary.add_row("Removed Servers", "none")
+    if result.backups:
+        summary.add_row(
+            "Backups",
+            ", ".join(str(path) for path in result.backups.values()),
+        )
+    console.print(summary)
+
+
+__all__: list[str] = ["app", "install", "main", "search", "uninstall", "validate"]
