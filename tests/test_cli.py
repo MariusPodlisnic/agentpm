@@ -7,6 +7,11 @@ from typer.testing import CliRunner
 from agentpm import cli
 from agentpm.cli import app
 from agentpm.models import (
+    BundleInstallResult,
+    BundleLock,
+    BundleLockEntry,
+    BundleManifest,
+    BundleSwitchResult,
     InstallResult,
     RegistryEntry,
     SearchResponse,
@@ -24,6 +29,7 @@ def test_cli_help_lists_core_commands() -> None:
     assert "search" in result.output
     assert "install" in result.output
     assert "uninstall" in result.output
+    assert "bundle" in result.output
 
 
 def test_cli_validate_valid_plugin_exits_zero(tmp_path: Path) -> None:
@@ -170,3 +176,101 @@ def test_cli_uninstall_renders_summary(
 
     assert result.exit_code == 0
     assert "my-plugin" in result.output
+
+
+def test_cli_bundle_subcommands(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    help_res = runner.invoke(app, ["bundle", "--help"])
+    assert help_res.exit_code == 0
+    for subcommand in ("export", "install", "use", "list"):
+        assert subcommand in help_res.output
+
+    output_file = tmp_path / "agentpm-bundle.json"
+
+    def fake_export(
+        clients: object,
+        name: str,
+        output_path: Path,
+    ) -> BundleManifest:
+        assert name == "team-pack"
+        assert output_path == output_file
+        return BundleManifest(name=name, required_env=["API_KEY"])
+
+    monkeypatch.setattr(cli, "export_bundle", fake_export)
+    monkeypatch.setattr(cli, "resolve_target_adapters", lambda _: [])
+
+    export_res = runner.invoke(
+        app,
+        ["bundle", "export", "--name", "team-pack", "--output", str(output_file)],
+    )
+    assert export_res.exit_code == 0
+    assert "team-pack" in export_res.output
+
+    def fake_install_bundle(
+        source: str,
+        target_clients: list[str] | None = None,
+        preview: object = None,
+        confirm: object = None,
+        secret_prompt: object = None,
+    ) -> BundleInstallResult:
+        assert source == "gh:acme/team-pack"
+        assert target_clients == ["cursor", "claude", "antigravity"]
+        assert callable(preview)
+        assert callable(confirm)
+        assert callable(secret_prompt)
+        return BundleInstallResult(
+            name="team-pack",
+            synced_servers=["fs"],
+            synced_clients=target_clients,
+        )
+
+    monkeypatch.setattr(cli, "install_bundle", fake_install_bundle)
+
+    install_res = runner.invoke(
+        app,
+        [
+            "bundle",
+            "install",
+            "gh:acme/team-pack",
+            "--to",
+            "cursor,claude,antigravity",
+        ],
+    )
+    assert install_res.exit_code == 0
+    assert "team-pack" in install_res.output
+
+    monkeypatch.setattr(
+        cli,
+        "activate_bundle",
+        lambda name: BundleSwitchResult(
+            active_bundle=name,
+            deactivated_bundles=["old-pack"],
+            updated_clients=["cursor"],
+        ),
+    )
+    use_res = runner.invoke(app, ["bundle", "use", "team-pack"])
+    assert use_res.exit_code == 0
+    assert "team-pack" in use_res.output
+
+    monkeypatch.setattr(
+        cli,
+        "list_bundles",
+        lambda: BundleLock(
+            active_bundle="team-pack",
+            bundles={
+                "team-pack": BundleLockEntry(
+                    name="team-pack",
+                    source="gh:acme/team-pack",
+                    active=True,
+                    clients=["cursor"],
+                    server_names=["fs"],
+                )
+            },
+        ),
+    )
+    list_res = runner.invoke(app, ["bundle", "list"])
+    assert list_res.exit_code == 0
+    assert "team-pack" in list_res.output
+    assert "active" in list_res.output

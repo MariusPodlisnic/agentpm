@@ -5,7 +5,16 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
-from agentpm.adapters import ConfigFormatError
+from agentpm.adapters import ConfigFormatError, resolve_target_adapters
+from agentpm.models import BundleManifest
+from agentpm.services.bundles import (
+    DEFAULT_BUNDLE_FILENAME,
+    BundleError,
+    activate_bundle,
+    export_bundle,
+    install_bundle,
+    list_bundles,
+)
 from agentpm.services.installer import InstallError, install_plugin, uninstall_plugin
 from agentpm.services.registry import search_registry
 from agentpm.services.validator import validate_plugin
@@ -15,6 +24,12 @@ app = typer.Typer(
     help="Package manager and validator for Agent Plugins and MCP servers.",
     no_args_is_help=True,
 )
+bundle_app = typer.Typer(
+    name="bundle",
+    help="Export, install, and switch shareable Agent Plugin bundles.",
+    no_args_is_help=True,
+)
+app.add_typer(bundle_app, name="bundle")
 console = Console()
 
 
@@ -30,6 +45,43 @@ def _prompt_secret_env(server_name: str, env_key: str) -> str:
         typer.prompt(
             f"Enter secret value for {env_key} (server '{server_name}')",
             hide_input=True,
+        )
+    )
+
+
+def _preview_bundle(bundle: BundleManifest) -> None:
+    table = Table(title=f"Bundle Preview: {bundle.name} (v{bundle.version})")
+    table.add_column("MCP Server", style="cyan")
+    table.add_column("Transport", style="magenta", no_wrap=True)
+    table.add_column("Command / URL", style="green")
+    table.add_column("Required Env", style="yellow")
+
+    for server_name, server in bundle.mcp_servers.items():
+        if server.transport == "stdio":
+            target = " ".join(filter(None, [server.command, *server.args]))
+        else:
+            target = server.url or ""
+        env_list = ", ".join(server.required_env) if server.required_env else "none"
+        table.add_row(server_name, server.transport, target, env_list)
+
+    if bundle.mcp_servers:
+        console.print(table)
+    else:
+        console.print(f"[cyan]Bundle '{bundle.name}' contains no MCP servers.[/cyan]")
+
+    if bundle.plugins:
+        plugin_names = ", ".join(plugin.name for plugin in bundle.plugins)
+        console.print(f"[cyan]Plugins:[/cyan] {plugin_names}")
+
+    if bundle.required_env:
+        console.print(f"[yellow]Required env vars:[/yellow] {', '.join(bundle.required_env)}")
+
+
+def _confirm_bundle_install(bundle: BundleManifest) -> bool:
+    return bool(
+        typer.confirm(
+            f"Install bundle '{bundle.name}' and write MCP servers to client configs?",
+            default=False,
         )
     )
 
@@ -192,4 +244,148 @@ def uninstall(
     console.print(summary)
 
 
-__all__: list[str] = ["app", "install", "main", "search", "uninstall", "validate"]
+@bundle_app.command("export")
+def bundle_export(
+    name: Annotated[
+        str,
+        typer.Option("--name", "-n", help="Name for the exported bundle."),
+    ],
+    output: Annotated[
+        Path,
+        typer.Option("--output", "-o", help="Output path for agentpm-bundle.json."),
+    ] = Path(DEFAULT_BUNDLE_FILENAME),
+    clients: Annotated[
+        str | None,
+        typer.Option("--clients", help="Comma-separated clients to export from."),
+    ] = None,
+) -> None:
+    try:
+        adapters = resolve_target_adapters(_parse_client_list(clients))
+        bundle = export_bundle(adapters, name, output)
+    except (BundleError, ConfigFormatError, ValueError) as exc:
+        console.print(f"[red]Bundle export failed: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    summary = Table(title=f"Exported Bundle: {bundle.name}")
+    summary.add_column("Field", style="cyan", no_wrap=True)
+    summary.add_column("Value", style="green")
+    summary.add_row("Output File", str(output))
+    summary.add_row("MCP Servers", str(len(bundle.mcp_servers)))
+    summary.add_row("Plugins", str(len(bundle.plugins)))
+    summary.add_row(
+        "Required Env",
+        ", ".join(bundle.required_env) if bundle.required_env else "none",
+    )
+    console.print(summary)
+
+
+@bundle_app.command("install")
+def bundle_install(
+    source: Annotated[
+        str,
+        typer.Argument(help="Local bundle path, gh:owner/repo, or GitHub Gist URL."),
+    ],
+    to: Annotated[
+        str | None,
+        typer.Option(
+            "--to",
+            help="Comma-separated target clients (e.g. cursor,claude,antigravity).",
+        ),
+    ] = None,
+) -> None:
+    target_clients = _parse_client_list(to)
+    try:
+        result = install_bundle(
+            source,
+            target_clients=target_clients,
+            preview=_preview_bundle,
+            confirm=_confirm_bundle_install,
+            secret_prompt=_prompt_secret_env,
+        )
+    except (BundleError, InstallError, ConfigFormatError, ValueError) as exc:
+        console.print(f"[red]Bundle install failed: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    if result.cancelled:
+        console.print(f"[yellow]Cancelled installation of bundle '{result.name}'.[/yellow]")
+        return
+
+    summary = Table(title=f"Installed Bundle: {result.name}")
+    summary.add_column("Field", style="cyan", no_wrap=True)
+    summary.add_column("Value", style="green")
+    summary.add_row(
+        "MCP Servers",
+        ", ".join(result.synced_servers) if result.synced_servers else "none",
+    )
+    summary.add_row(
+        "Synced Clients",
+        ", ".join(result.synced_clients) if result.synced_clients else "none",
+    )
+    if result.backups:
+        summary.add_row(
+            "Backups",
+            ", ".join(str(path) for path in result.backups.values()),
+        )
+    console.print(summary)
+
+
+@bundle_app.command("use")
+def bundle_use(
+    name: Annotated[
+        str,
+        typer.Argument(help="Installed bundle name to activate."),
+    ],
+) -> None:
+    try:
+        result = activate_bundle(name)
+    except (BundleError, ConfigFormatError, ValueError) as exc:
+        console.print(f"[red]Bundle switch failed: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    summary = Table(title=f"Active Bundle: {result.active_bundle}")
+    summary.add_column("Field", style="cyan", no_wrap=True)
+    summary.add_column("Value", style="green")
+    summary.add_row(
+        "Deactivated",
+        ", ".join(result.deactivated_bundles) if result.deactivated_bundles else "none",
+    )
+    summary.add_row(
+        "Updated Clients",
+        ", ".join(result.updated_clients) if result.updated_clients else "none",
+    )
+    console.print(summary)
+
+
+@bundle_app.command("list")
+def bundle_list() -> None:
+    lock = list_bundles()
+    if not lock.bundles:
+        console.print("[yellow]No bundles installed.[/yellow]")
+        return
+
+    table = Table(title="Installed Bundles")
+    table.add_column("Name", style="cyan")
+    table.add_column("Status", style="magenta", no_wrap=True)
+    table.add_column("Servers", style="green")
+    table.add_column("Clients", style="yellow")
+    for entry in lock.bundles.values():
+        status = "active" if entry.active else "inactive"
+        servers = ", ".join(entry.server_names) if entry.server_names else "none"
+        clients = ", ".join(entry.clients) if entry.clients else "none"
+        table.add_row(entry.name, status, servers, clients)
+    console.print(table)
+
+
+__all__: list[str] = [
+    "app",
+    "bundle_app",
+    "bundle_export",
+    "bundle_install",
+    "bundle_list",
+    "bundle_use",
+    "install",
+    "main",
+    "search",
+    "uninstall",
+    "validate",
+]
