@@ -1,5 +1,6 @@
 import asyncio
 import json
+import threading
 from pathlib import Path
 
 import httpx
@@ -7,14 +8,21 @@ from textual.widgets import Checkbox, DataTable, Input, ListView, Static, Tabbed
 
 from agentpm.models import (
     BundleInstallResult,
+    BundleLock,
+    BundleLockEntry,
     BundleManifest,
     BundleMcpServer,
+    BundleSwitchResult,
     CuratedBundle,
     DiagnosticCheck,
     DoctorReport,
+    InstalledPluginRecord,
     InstallResult,
+    InstallScope,
     RegistryEntry,
+    SearchItemFilter,
     SearchResponse,
+    UninstallResult,
 )
 from agentpm.services.bundles import load_curated_bundles
 from agentpm.ui.app import AgentPmApp, DoctorModal, InstallModal
@@ -297,3 +305,392 @@ def test_load_curated_bundles_local_and_github_fallback(tmp_path: Path) -> None:
     assert len(remote_bundles) == 1
     assert remote_bundles[0].manifest.name == "local-starter"
     assert remote_warnings == []
+
+
+def test_tui_type_filter_and_install_modal_project_scope_disables_claude_desktop() -> None:
+    entries = [
+        RegistryEntry(name="mcp-a", item_type="MCP", transport="stdio", source="MCP Registry"),
+        RegistryEntry(name="skill-b", item_type="Skill", transport="n/a", source="GitHub"),
+    ]
+
+    def fake_search(q: str, limit: int = 20, bypass_cache: bool = False) -> SearchResponse:
+        _ = (limit, bypass_cache)
+        return SearchResponse(query=q, results=entries)
+
+    async def run() -> None:
+        app = AgentPmApp(
+            search_fn=fake_search,
+            load_bundles_fn=lambda: ([], []),
+            detected_clients_fn=lambda: ["cursor", "claude", "claude-code", "vscode"],
+        )
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            await pilot.click("#filter-skill")
+            await pilot.pause()
+            results = app.query_one("#results-list", ListView)
+            assert len(results.children) == 1
+
+            results.focus()
+            await pilot.press("i")
+            await pilot.pause()
+            assert isinstance(app.screen, InstallModal)
+            await pilot.click("#scope-project")
+            await pilot.pause()
+            claude_cb = app.screen.query_one("#client-claude", Checkbox)
+            assert claude_cb.disabled is True
+            assert claude_cb.value is False
+
+    asyncio.run(run())
+
+
+def test_tui_installed_tab_lists_and_uninstalls_item(tmp_path: Path) -> None:
+    uninstalled: list[tuple[str, str]] = []
+
+    def fake_search(q: str, limit: int = 20, bypass_cache: bool = False) -> SearchResponse:
+        _ = (limit, bypass_cache)
+        return SearchResponse(query=q)
+
+    def fake_uninstall(name: str, scope: InstallScope = "global") -> UninstallResult:
+        uninstalled.append((name, scope))
+        return UninstallResult(name=name, removed_files=True)
+
+    async def run() -> None:
+        app = AgentPmApp(
+            search_fn=fake_search,
+            load_bundles_fn=lambda: ([], []),
+            list_installed_fn=lambda: [
+                InstalledPluginRecord(
+                    name="demo-plugin",
+                    source="local",
+                    install_path=tmp_path / "demo",
+                    data_path=tmp_path / "data",
+                    clients=["cursor"],
+                    scope="project",
+                )
+            ],
+            list_bundles_fn=lambda: BundleLock(),
+            uninstall_fn=fake_uninstall,
+        )
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            app.query_one("#main-tabs", TabbedContent).active = "installed-tab"
+            await pilot.pause()
+            installed_list = app.query_one("#installed-list", ListView)
+            assert len(installed_list.children) == 1
+            installed_list.focus()
+            await pilot.press("u")
+            await pilot.pause()
+            assert uninstalled == [("demo-plugin", "project")]
+
+    asyncio.run(run())
+
+
+def test_tui_all_type_filters_debounced_search_and_non_blocking_workers() -> None:
+    search_calls: list[tuple[str, SearchItemFilter]] = []
+    release_search = threading.Event()
+    search_started = threading.Event()
+
+    all_entries = [
+        RegistryEntry(name="mcp-srv", item_type="MCP", transport="stdio", source="MCP Registry"),
+        RegistryEntry(
+            name="org/repo:unity-skill",
+            item_type="Skill",
+            transport="n/a",
+            source="GitHub",
+            skill_path="skills/unity/SKILL.md",
+        ),
+        RegistryEntry(
+            name="org/plug",
+            item_type="Plugin",
+            transport="stdio",
+            source="GitHub",
+            url="https://github.com/org/plug",
+        ),
+        RegistryEntry(
+            name="starter-mcp",
+            item_type="Bundle",
+            transport="n/a",
+            source="Curated Bundles",
+        ),
+    ]
+
+    def gated_search(
+        query: str,
+        limit: int = 20,
+        bypass_cache: bool = False,
+        item_type: SearchItemFilter = "all",
+    ) -> SearchResponse:
+        _ = (limit, bypass_cache)
+        search_calls.append((query, item_type))
+        if query == "async-test":
+            search_started.set()
+            release_search.wait(timeout=2.0)
+        if item_type == "all":
+            matched = all_entries
+        else:
+            matched = [e for e in all_entries if e.item_type.lower() == item_type]
+        return SearchResponse(query=query, results=matched)
+
+    async def run() -> None:
+        app = AgentPmApp(
+            search_fn=gated_search,
+            preview_fn=lambda item: item.description or item.name,
+            load_bundles_fn=lambda: ([], []),
+            list_installed_fn=lambda: [],
+            list_bundles_fn=lambda: BundleLock(),
+            detected_clients_fn=lambda: ["cursor"],
+        )
+        async with app.run_test(size=(80, 24)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+            results = app.query_one("#results-list", ListView)
+            assert len(results.children) == 4
+
+            for button_id in ("#filter-mcp", "#filter-skill", "#filter-plugin", "#filter-bundle"):
+                await pilot.click(button_id)
+                await app.workers.wait_for_complete()
+                await pilot.pause()
+                assert len(results.children) == 1
+
+            await pilot.click("#filter-all")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert len(results.children) == 4
+
+            search_input = app.query_one("#search-input", Input)
+            search_input.focus()
+            search_input.value = "async-test"
+            await pilot.pause(0.4)
+            assert search_started.is_set()
+
+            tabs = app.query_one("#main-tabs", TabbedContent)
+            tabs.active = "bundles-tab"
+            await pilot.pause()
+            assert tabs.active == "bundles-tab"
+
+            release_search.set()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert any(q == "async-test" for q, _ in search_calls)
+
+    asyncio.run(run())
+
+
+def test_tui_install_modal_five_clients_and_project_write_secrets(tmp_path: Path) -> None:
+    install_calls: list[tuple[str, list[str], InstallScope, bool | None, str]] = []
+    entry = RegistryEntry(
+        name="io.example/vault",
+        item_type="MCP",
+        transport="stdio",
+        source="MCP Registry",
+        description="Vault server.",
+        required_env=["VAULT_TOKEN"],
+    )
+
+    def fake_search(q: str, limit: int = 20, bypass_cache: bool = False) -> SearchResponse:
+        _ = (limit, bypass_cache)
+        return SearchResponse(query=q, results=[entry])
+
+    def fake_install(
+        source: str,
+        target_clients: list[str] | None = None,
+        secret_prompt: object = None,
+        scope: InstallScope = "global",
+        write_secrets: bool | None = None,
+    ) -> InstallResult:
+        token_val = ""
+        if callable(secret_prompt) and (write_secrets or scope == "global"):
+            token_val = str(secret_prompt("vault", "VAULT_TOKEN"))
+        clients = target_clients or []
+        install_calls.append((source, clients, scope, write_secrets, token_val))
+        return InstallResult(
+            name="vault",
+            install_path=tmp_path / "plugins" / "vault",
+            data_path=tmp_path / "data" / "vault",
+            scope=scope,
+            synced_servers=["vault"],
+            synced_clients=clients,
+        )
+
+    async def run() -> None:
+        app = AgentPmApp(
+            search_fn=fake_search,
+            preview_fn=lambda item: item.description,
+            load_bundles_fn=lambda: ([], []),
+            list_installed_fn=lambda: [],
+            list_bundles_fn=lambda: BundleLock(),
+            install_fn=fake_install,
+            detected_clients_fn=lambda: [
+                "cursor",
+                "claude",
+                "claude-code",
+                "vscode",
+                "antigravity",
+            ],
+        )
+        async with app.run_test(size=(80, 24)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+            results = app.query_one("#results-list", ListView)
+            results.focus()
+            await pilot.press("i")
+            await pilot.pause()
+            assert isinstance(app.screen, InstallModal)
+
+            for cid in ("cursor", "claude", "claude-code", "vscode", "antigravity"):
+                cb = app.screen.query_one(f"#client-{cid}", Checkbox)
+                assert cb.value is True
+
+            write_secrets_cb = app.screen.query_one("#write-secrets", Checkbox)
+            assert write_secrets_cb.disabled is True
+
+            await pilot.click("#scope-project")
+            await pilot.pause()
+            assert app.screen.query_one("#client-claude", Checkbox).disabled is True
+            assert app.screen.query_one("#client-claude", Checkbox).value is False
+            assert write_secrets_cb.disabled is False
+            assert write_secrets_cb.display is True
+            assert write_secrets_cb.value is False
+
+            await pilot.click("#confirm-install")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert install_calls[-1] == (
+                "io.example/vault",
+                ["cursor", "claude-code", "vscode", "antigravity"],
+                "project",
+                False,
+                "",
+            )
+
+            await pilot.press("i")
+            await pilot.pause()
+            assert isinstance(app.screen, InstallModal)
+            await pilot.click("#scope-project")
+            await pilot.pause()
+            await pilot.click("#write-secrets")
+            await pilot.pause()
+            assert app.screen.query_one("#write-secrets", Checkbox).value is True
+            app.screen.query_one("#env-VAULT_TOKEN", Input).value = "s3cr3t"
+            await pilot.click("#confirm-install")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert install_calls[-1] == (
+                "io.example/vault",
+                ["cursor", "claude-code", "vscode", "antigravity"],
+                "project",
+                True,
+                "s3cr3t",
+            )
+
+    asyncio.run(run())
+
+
+def test_tui_installed_tab_activates_bundle_and_runs_doctor(tmp_path: Path) -> None:
+    activated: list[tuple[str, InstallScope]] = []
+    doctor_called = False
+
+    def fake_search(q: str, limit: int = 20, bypass_cache: bool = False) -> SearchResponse:
+        _ = (limit, bypass_cache)
+        return SearchResponse(query=q)
+
+    def fake_activate_bundle(name: str, scope: InstallScope = "global") -> BundleSwitchResult:
+        activated.append((name, scope))
+        return BundleSwitchResult(
+            active_bundle=name,
+            deactivated_bundles=["active-stack"],
+            updated_clients=["cursor"],
+        )
+
+    def fake_doctor() -> DoctorReport:
+        nonlocal doctor_called
+        doctor_called = True
+        return DoctorReport(
+            checks=[
+                DiagnosticCheck(
+                    category="Bundle Port",
+                    target="unity-bridge",
+                    status="pass",
+                    detail="127.0.0.1:8080 reachable",
+                )
+            ]
+        )
+
+    async def run() -> None:
+        app = AgentPmApp(
+            search_fn=fake_search,
+            load_bundles_fn=lambda: ([], []),
+            list_installed_fn=lambda: [
+                InstalledPluginRecord(
+                    name="demo-mcp",
+                    source="local",
+                    install_path=tmp_path / "demo-mcp",
+                    data_path=tmp_path / "data",
+                    server_names=["demo"],
+                    skill_names=["demo-skill"],
+                    clients=["cursor"],
+                    scope="global",
+                )
+            ],
+            list_bundles_fn=lambda: BundleLock(
+                active_bundle="active-stack",
+                bundles={
+                    "active-stack": BundleLockEntry(
+                        name="active-stack",
+                        source="starter-mcp",
+                        active=True,
+                        scope="global",
+                        clients=["cursor"],
+                        server_names=["fs"],
+                    ),
+                    "unity-stack": BundleLockEntry(
+                        name="unity-stack",
+                        source="unity-dev",
+                        active=False,
+                        scope="project",
+                        clients=["cursor", "vscode"],
+                        server_names=["unity"],
+                        skill_names=["unity-editor"],
+                    ),
+                },
+            ),
+            activate_bundle_fn=fake_activate_bundle,
+            doctor_fn=fake_doctor,
+        )
+        async with app.run_test(size=(80, 24)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            app.query_one("#main-tabs", TabbedContent).active = "installed-tab"
+            await pilot.pause()
+
+            installed_list = app.query_one("#installed-list", ListView)
+            assert len(installed_list.children) == 3
+
+            plugin_preview = str(app.query_one("#installed-preview-content", Static).render())
+            assert "demo-mcp" in plugin_preview
+            assert "demo-skill" in plugin_preview
+            assert "global" in plugin_preview
+
+            installed_list.focus()
+            installed_list.index = 2
+            await pilot.pause()
+
+            bundle_preview = str(app.query_one("#installed-preview-content", Static).render())
+            assert "unity-stack" in bundle_preview
+            assert "inactive" in bundle_preview
+            assert "project" in bundle_preview
+
+            await pilot.press("a")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert activated == [("unity-stack", "project")]
+
+            await pilot.press("d")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert doctor_called is True
+            assert isinstance(app.screen, DoctorModal)
+
+    asyncio.run(run())
