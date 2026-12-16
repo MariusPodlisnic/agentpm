@@ -323,7 +323,9 @@ class InstalledPluginRecord(BaseModel):
     install_path: Path
     data_path: Path
     server_names: list[str] = Field(default_factory=list)
+    skill_names: list[str] = Field(default_factory=list)
     clients: list[str] = Field(default_factory=list)
+    scope: InstallScope = "global"
 
 
 class InstallState(BaseModel):
@@ -334,15 +336,19 @@ class InstallResult(BaseModel):
     name: str
     install_path: Path
     data_path: Path
+    scope: InstallScope = "global"
     synced_servers: list[str] = Field(default_factory=list)
+    synced_skills: list[str] = Field(default_factory=list)
     synced_clients: list[str] = Field(default_factory=list)
     backups: dict[str, Path] = Field(default_factory=dict)
+    warnings: list[str] = Field(default_factory=list)
 
 
 class UninstallResult(BaseModel):
     name: str
     removed_files: bool
     removed_servers: dict[str, list[str]] = Field(default_factory=dict)
+    removed_skills: dict[str, list[str]] = Field(default_factory=dict)
     backups: dict[str, Path] = Field(default_factory=dict)
 
 
