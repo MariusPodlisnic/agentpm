@@ -663,3 +663,65 @@ def test_cli_uninstall_passes_scope_project(monkeypatch: pytest.MonkeyPatch) -> 
         "scope": "project",
     }
     assert "demo-skill" in res.output
+
+
+def test_cli_install_curated_bundle_short_name_routes_through_preview_and_confirm(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    doctor_calls: list[list[str] | None] = []
+
+    def fake_doctor(target_clients: list[str] | None = None) -> DoctorReport:
+        doctor_calls.append(target_clients)
+        return DoctorReport(
+            checks=[
+                DiagnosticCheck(
+                    category="MCP Server",
+                    target="cursor / filesystem",
+                    status="pass",
+                    detail="ok",
+                )
+            ]
+        )
+
+    monkeypatch.setattr(cli, "run_doctor", fake_doctor)
+
+    cursor_cfg = tmp_path / ".cursor" / "mcp.json"
+    cursor_cfg.parent.mkdir(parents=True)
+    cursor_cfg.write_text(json.dumps({"mcpServers": {}}), encoding="utf-8")
+
+    monkeypatch.setattr(
+        "agentpm.services.bundles.resolve_target_adapters",
+        lambda target_clients=None: [CursorAdapter(config_path=cursor_cfg)],
+    )
+
+    cancelled_res = runner.invoke(
+        app,
+        ["install", "starter-mcp", "--to", "cursor", "--verify"],
+        input="n\n",
+    )
+    assert cancelled_res.exit_code == 0
+    assert "Bundle Preview: starter-mcp" in cancelled_res.output
+    assert "filesystem" in cancelled_res.output
+    assert "Cancelled installation of bundle 'starter-mcp'" in cancelled_res.output
+    assert doctor_calls == []
+    assert json.loads(cursor_cfg.read_text(encoding="utf-8")) == {"mcpServers": {}}
+
+    confirmed_res = runner.invoke(
+        app,
+        ["install", "starter-mcp", "--to", "cursor", "--verify"],
+        input="y\n",
+    )
+    assert confirmed_res.exit_code == 0
+    assert "Bundle Preview: starter-mcp" in confirmed_res.output
+    assert "Installed Bundle: starter-mcp" in confirmed_res.output
+    assert "filesystem" in confirmed_res.output
+    assert "cursor" in confirmed_res.output
+    assert doctor_calls == [["cursor"]]
+    assert "PASS" in confirmed_res.output
+    installed_data = json.loads(cursor_cfg.read_text(encoding="utf-8"))
+    assert "filesystem" in installed_data["mcpServers"]
+    assert "memory" in installed_data["mcpServers"]

@@ -18,6 +18,7 @@ from agentpm.services.bundles import (
     activate_bundle,
     export_bundle,
     install_bundle,
+    is_curated_bundle_name,
     list_bundles,
 )
 from agentpm.services.doctor import DEFAULT_HANDSHAKE_TIMEOUT_SECONDS, run_doctor
@@ -128,6 +129,59 @@ def _render_doctor_report(report: DoctorReport) -> None:
         raise typer.Exit(code=1)
 
 
+def _run_verify(synced_clients: list[str], target_clients: list[str] | None) -> None:
+    try:
+        report = run_doctor(target_clients=synced_clients or target_clients)
+    except ValueError as exc:
+        console.print(f"[red]Doctor verification failed: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
+    _render_doctor_report(report)
+
+
+def _run_bundle_install(
+    source: str,
+    target_clients: list[str] | None,
+    *,
+    verify: bool = False,
+) -> None:
+    try:
+        result = install_bundle(
+            source,
+            target_clients=target_clients,
+            preview=_preview_bundle,
+            confirm=_confirm_bundle_install,
+            secret_prompt=_prompt_secret_env,
+        )
+    except (BundleError, InstallError, ConfigFormatError, ValueError) as exc:
+        console.print(f"[red]Bundle install failed: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    if result.cancelled:
+        console.print(f"[yellow]Cancelled installation of bundle '{result.name}'.[/yellow]")
+        return
+
+    summary = Table(title=f"Installed Bundle: {result.name}")
+    summary.add_column("Field", style="cyan", no_wrap=True)
+    summary.add_column("Value", style="green")
+    summary.add_row(
+        "MCP Servers",
+        ", ".join(result.synced_servers) if result.synced_servers else "none",
+    )
+    summary.add_row(
+        "Synced Clients",
+        ", ".join(result.synced_clients) if result.synced_clients else "none",
+    )
+    if result.backups:
+        summary.add_row(
+            "Backups",
+            ", ".join(str(path) for path in result.backups.values()),
+        )
+    console.print(summary)
+
+    if verify:
+        _run_verify(result.synced_clients, target_clients)
+
+
 @app.callback()
 def main(ctx: typer.Context) -> None:
     if ctx.invoked_subcommand is None:
@@ -233,6 +287,10 @@ def install(
     ] = False,
 ) -> None:
     target_clients = _parse_client_list(to)
+    if not Path(name).expanduser().exists() and is_curated_bundle_name(name):
+        _run_bundle_install(name, target_clients=target_clients, verify=verify)
+        return
+
     effective_write_secrets: bool | None = (
         True if write_secrets else (False if scope == "project" else None)
     )
@@ -277,12 +335,7 @@ def install(
         console.print(f"[yellow]Warning: {warning}[/yellow]")
 
     if verify:
-        try:
-            report = run_doctor(target_clients=result.synced_clients or target_clients)
-        except ValueError as exc:
-            console.print(f"[red]Doctor verification failed: {exc}[/red]")
-            raise typer.Exit(code=1) from exc
-        _render_doctor_report(report)
+        _run_verify(result.synced_clients, target_clients)
 
 
 @app.command()
@@ -421,40 +474,7 @@ def bundle_install(
         ),
     ] = None,
 ) -> None:
-    target_clients = _parse_client_list(to)
-    try:
-        result = install_bundle(
-            source,
-            target_clients=target_clients,
-            preview=_preview_bundle,
-            confirm=_confirm_bundle_install,
-            secret_prompt=_prompt_secret_env,
-        )
-    except (BundleError, InstallError, ConfigFormatError, ValueError) as exc:
-        console.print(f"[red]Bundle install failed: {exc}[/red]")
-        raise typer.Exit(code=1) from exc
-
-    if result.cancelled:
-        console.print(f"[yellow]Cancelled installation of bundle '{result.name}'.[/yellow]")
-        return
-
-    summary = Table(title=f"Installed Bundle: {result.name}")
-    summary.add_column("Field", style="cyan", no_wrap=True)
-    summary.add_column("Value", style="green")
-    summary.add_row(
-        "MCP Servers",
-        ", ".join(result.synced_servers) if result.synced_servers else "none",
-    )
-    summary.add_row(
-        "Synced Clients",
-        ", ".join(result.synced_clients) if result.synced_clients else "none",
-    )
-    if result.backups:
-        summary.add_row(
-            "Backups",
-            ", ".join(str(path) for path in result.backups.values()),
-        )
-    console.print(summary)
+    _run_bundle_install(source, target_clients=_parse_client_list(to))
 
 
 @bundle_app.command("use")

@@ -13,8 +13,10 @@ from agentpm.services.bundles import (
     export_bundle,
     fetch_bundle,
     install_bundle,
+    is_curated_bundle_name,
     is_secret_env_key,
     list_bundles,
+    load_curated_bundles,
 )
 
 
@@ -346,3 +348,63 @@ def test_switching_between_two_bundles_preserves_unmanaged_user_servers(
 def test_activate_unknown_bundle_raises(tmp_path: Path) -> None:
     with pytest.raises(BundleNotFoundError):
         activate_bundle("missing-bundle", adapters=[], base_dir=tmp_path / "agentpm-home")
+
+
+def test_fetch_bundle_resolves_packaged_curated_short_name_offline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    bundle = fetch_bundle("starter-mcp")
+    assert bundle.name == "starter-mcp"
+    assert "filesystem" in bundle.mcp_servers
+
+    fullstack = fetch_bundle("fullstack-dev")
+    assert fullstack.name == "fullstack-dev"
+    assert "github" in fullstack.mcp_servers
+
+
+def test_load_curated_bundles_falls_back_to_packaged_when_offline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    bundles, warnings = load_curated_bundles()
+    names = {item.manifest.name for item in bundles}
+    assert {"starter-mcp", "fullstack-dev"}.issubset(names)
+    assert warnings == []
+
+    def offline_handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("offline", request=request)
+
+    offline_client = httpx.Client(transport=httpx.MockTransport(offline_handler))
+    fallback_bundles, fallback_warnings = load_curated_bundles(
+        local_bundles_dir=tmp_path / "nonexistent",
+        client=offline_client,
+    )
+    fallback_names = {item.manifest.name for item in fallback_bundles}
+    assert {"starter-mcp", "fullstack-dev"}.issubset(fallback_names)
+    assert len(fallback_warnings) == 1
+
+
+def test_is_curated_bundle_name_handles_packaged_local_and_rejects_paths_and_urls(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    assert is_curated_bundle_name("starter-mcp") is True
+    assert is_curated_bundle_name("fullstack-dev") is True
+    assert is_curated_bundle_name("missing-bundle") is False
+    assert is_curated_bundle_name("bundles/starter-mcp") is False
+    assert is_curated_bundle_name("bundles\\starter-mcp") is False
+    assert is_curated_bundle_name("https://example.com/starter-mcp.json") is False
+    assert is_curated_bundle_name("gh:owner/starter-mcp") is False
+
+    local_bundles = tmp_path / "bundles"
+    local_bundles.mkdir()
+    (local_bundles / "local-pack.json").write_text(
+        json.dumps({"name": "local-pack", "mcp_servers": {}, "required_env": []}),
+        encoding="utf-8",
+    )
+    assert is_curated_bundle_name("local-pack") is True
+    assert fetch_bundle("local-pack").name == "local-pack"

@@ -2,6 +2,7 @@ import json
 import os
 import re
 from collections.abc import Callable
+from importlib.resources import files
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -358,6 +359,45 @@ def _fetch_gist_url(source: str, http_client: httpx.Client) -> BundleManifest:
     raise BundleError(f"Gist file in '{source}' has no readable content")
 
 
+def _is_plain_bundle_name(source: str) -> bool:
+    if not source or not source.strip():
+        return False
+    return not ("/" in source or "\\" in source or "://" in source or source.startswith("gh:"))
+
+
+def _load_packaged_curated_bundles() -> list[CuratedBundle]:
+    bundles: list[CuratedBundle] = []
+    try:
+        package_root = files("agentpm.bundles")
+    except (ModuleNotFoundError, FileNotFoundError, OSError):
+        return bundles
+
+    for resource in sorted(package_root.iterdir(), key=lambda entry: entry.name):
+        if not resource.is_file() or not resource.name.endswith(".json"):
+            continue
+        try:
+            manifest = BundleManifest.model_validate_json(resource.read_text(encoding="utf-8"))
+        except (OSError, ValidationError):
+            continue
+        bundles.append(CuratedBundle(source=manifest.name, manifest=manifest))
+    return bundles
+
+
+def _resolve_packaged_curated_bundle(source: str) -> BundleManifest | None:
+    for curated in _load_packaged_curated_bundles():
+        if curated.manifest.name == source:
+            return curated.manifest
+    return None
+
+
+def is_curated_bundle_name(source: str) -> bool:
+    if not _is_plain_bundle_name(source):
+        return False
+    if (_default_local_bundles_dir() / f"{source}.json").is_file():
+        return True
+    return _resolve_packaged_curated_bundle(source) is not None
+
+
 def fetch_bundle(source: str, client: httpx.Client | None = None) -> BundleManifest:
     candidate = Path(source).expanduser()
     if candidate.exists():
@@ -365,6 +405,14 @@ def fetch_bundle(source: str, client: httpx.Client | None = None) -> BundleManif
         if not bundle_file.is_file():
             raise BundleError(f"Bundle file not found: {bundle_file}")
         return _parse_bundle_payload(bundle_file.read_text(encoding="utf-8"), source)
+
+    if _is_plain_bundle_name(source):
+        local_curated_file = _default_local_bundles_dir() / f"{source}.json"
+        if local_curated_file.is_file():
+            return _parse_bundle_payload(local_curated_file.read_text(encoding="utf-8"), source)
+        packaged_manifest = _resolve_packaged_curated_bundle(source)
+        if packaged_manifest is not None:
+            return packaged_manifest
 
     owns_client = client is None
     http_client = (
@@ -678,6 +726,11 @@ def load_curated_bundles(
         if bundles:
             return bundles, warnings
 
+    if local_bundles_dir is None and client is None:
+        packaged = _load_packaged_curated_bundles()
+        if packaged:
+            return packaged, warnings
+
     owns_client = client is None
     http_client = (
         client
@@ -726,6 +779,11 @@ def load_curated_bundles(
         if owns_client:
             http_client.close()
 
+    if not bundles:
+        packaged = _load_packaged_curated_bundles()
+        if packaged:
+            return packaged, warnings
+
     return bundles, warnings
 
 
@@ -742,6 +800,7 @@ __all__: list[str] = [
     "export_bundle",
     "fetch_bundle",
     "install_bundle",
+    "is_curated_bundle_name",
     "is_secret_env_key",
     "list_bundles",
     "load_curated_bundles",
