@@ -4,6 +4,7 @@ from typing import Literal, Self
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 TransportType = Literal["stdio", "streamable-http", "sse"]
+RegistryItemType = Literal["MCP", "Skill", "Plugin"]
 
 
 def _validate_non_blank(value: str, field_name: str) -> str:
@@ -108,10 +109,35 @@ class ValidationResult(BaseModel):
         return len(self.errors) == 0
 
 
+class RegistryEntry(BaseModel):
+    name: str
+    item_type: RegistryItemType
+    transport: str
+    source: str
+    description: str = ""
+    url: str | None = None
+    version: str | None = None
+
+
+class SearchCacheEntry(BaseModel):
+    cached_at: float
+    results: list[RegistryEntry] = Field(default_factory=list)
+
+
+class SearchResponse(BaseModel):
+    query: str
+    results: list[RegistryEntry] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
 __all__: list[str] = [
     "McpConfig",
     "McpServerConfig",
     "PluginManifest",
+    "RegistryEntry",
+    "RegistryItemType",
+    "SearchCacheEntry",
+    "SearchResponse",
     "SkillFrontmatter",
     "TransportType",
     "ValidatedSkill",

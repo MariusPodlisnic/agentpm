@@ -1,1 +1,299 @@
-__all__: list[str] = []
+import hashlib
+import os
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import httpx
+from pydantic import ValidationError
+
+from agentpm.models import RegistryEntry, RegistryItemType, SearchCacheEntry, SearchResponse
+
+MCP_REGISTRY_URL: str = "https://registry.modelcontextprotocol.io/v0/servers"
+GITHUB_REPO_SEARCH_URL: str = "https://api.github.com/search/repositories"
+OFFICIAL_REGISTRY_META_KEY: str = "io.modelcontextprotocol.registry/official"
+DEFAULT_CACHE_TTL_SECONDS: float = 900.0
+DEFAULT_HTTP_TIMEOUT_SECONDS: float = 10.0
+
+
+def _default_cache_dir() -> Path:
+    return Path.home() / ".agentpm" / "cache"
+
+
+def _extract_official_meta(item: dict[str, Any], server_data: dict[str, Any]) -> dict[str, Any]:
+    raw_meta = item.get("_meta")
+    if not isinstance(raw_meta, dict):
+        raw_meta = server_data.get("_meta")
+    if not isinstance(raw_meta, dict):
+        return {}
+    official = raw_meta.get(OFFICIAL_REGISTRY_META_KEY)
+    return official if isinstance(official, dict) else {}
+
+
+def _extract_transports(server_data: dict[str, Any]) -> str:
+    transports: list[str] = []
+
+    raw_packages = server_data.get("packages")
+    if isinstance(raw_packages, list):
+        for package in raw_packages:
+            if not isinstance(package, dict):
+                continue
+            transport_value = package.get("transport")
+            if isinstance(transport_value, dict):
+                transport_type = transport_value.get("type")
+                if isinstance(transport_type, str) and transport_type not in transports:
+                    transports.append(transport_type)
+            elif isinstance(transport_value, str) and transport_value not in transports:
+                transports.append(transport_value)
+
+    raw_remotes = server_data.get("remotes")
+    if isinstance(raw_remotes, list):
+        for remote in raw_remotes:
+            if not isinstance(remote, dict):
+                continue
+            remote_type = remote.get("type")
+            if isinstance(remote_type, str) and remote_type not in transports:
+                transports.append(remote_type)
+            else:
+                remote_transport = remote.get("transport")
+                if isinstance(remote_transport, dict):
+                    nested_type = remote_transport.get("type")
+                    if isinstance(nested_type, str) and nested_type not in transports:
+                        transports.append(nested_type)
+
+    return ", ".join(transports) if transports else "unknown"
+
+
+def _extract_repository_url(server_data: dict[str, Any]) -> str | None:
+    repository = server_data.get("repository")
+    if isinstance(repository, dict):
+        url = repository.get("url")
+        if isinstance(url, str) and url.strip():
+            return url
+    return None
+
+
+def _classify_github_repo(topics: list[str]) -> RegistryItemType:
+    normalized = {topic.lower() for topic in topics}
+    if "agent-skills" in normalized and "agent-plugin" not in normalized:
+        return "Skill"
+    return "Plugin"
+
+
+class RegistryService:
+    def __init__(
+        self,
+        client: httpx.Client | None = None,
+        cache_dir: Path | None = None,
+        cache_ttl_seconds: float = DEFAULT_CACHE_TTL_SECONDS,
+        github_token: str | None = None,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self._owns_client = client is None
+        self._client = (
+            client
+            if client is not None
+            else httpx.Client(timeout=DEFAULT_HTTP_TIMEOUT_SECONDS, follow_redirects=True)
+        )
+        self._cache_dir = cache_dir if cache_dir is not None else _default_cache_dir()
+        self._cache_ttl_seconds = cache_ttl_seconds
+        self._github_token = (
+            github_token
+            if github_token is not None
+            else os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+        )
+        self._clock: Callable[[], float] = clock if clock is not None else time.time
+
+    def close(self) -> None:
+        if self._owns_client:
+            self._client.close()
+
+    def __enter__(self) -> "RegistryService":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def _cache_file_path(self, source: str, query: str, limit: int) -> Path:
+        key_input = f"{source}:{query.strip().lower()}:{limit}".encode()
+        digest = hashlib.sha256(key_input).hexdigest()[:24]
+        return self._cache_dir / f"{source}_{digest}.json"
+
+    def _read_cache(self, path: Path) -> list[RegistryEntry] | None:
+        if not path.is_file():
+            return None
+        try:
+            cached = SearchCacheEntry.model_validate_json(path.read_text(encoding="utf-8"))
+        except (OSError, ValidationError):
+            return None
+        age = self._clock() - cached.cached_at
+        if age < 0 or age >= self._cache_ttl_seconds:
+            return None
+        return cached.results
+
+    def _write_cache(self, path: Path, results: list[RegistryEntry]) -> None:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            entry = SearchCacheEntry(cached_at=self._clock(), results=results)
+            temp_path = path.with_suffix(".tmp")
+            temp_path.write_text(entry.model_dump_json(), encoding="utf-8")
+            temp_path.replace(path)
+        except OSError:
+            return
+
+    def search_mcp_registry(self, query: str, limit: int = 20) -> list[RegistryEntry]:
+        response = self._client.get(
+            MCP_REGISTRY_URL,
+            params={"search": query, "limit": limit},
+            headers={"Accept": "application/json", "User-Agent": "agentpm"},
+        )
+        response.raise_for_status()
+        payload: object = response.json()
+        if not isinstance(payload, dict):
+            return []
+
+        raw_servers = payload.get("servers")
+        if not isinstance(raw_servers, list):
+            return []
+
+        deduped: dict[str, tuple[bool, RegistryEntry]] = {}
+        for item in raw_servers:
+            if not isinstance(item, dict):
+                continue
+            server_data = item.get("server")
+            if not isinstance(server_data, dict):
+                server_data = item
+
+            official_meta = _extract_official_meta(item, server_data)
+            if official_meta.get("status") != "active":
+                continue
+
+            name = server_data.get("name")
+            if not isinstance(name, str) or not name.strip():
+                continue
+
+            is_latest = bool(official_meta.get("isLatest", False))
+            description = server_data.get("description")
+            version = server_data.get("version")
+
+            entry = RegistryEntry(
+                name=name,
+                item_type="MCP",
+                transport=_extract_transports(server_data),
+                source="MCP Registry",
+                description=description if isinstance(description, str) else "",
+                url=_extract_repository_url(server_data),
+                version=version if isinstance(version, str) else None,
+            )
+
+            existing = deduped.get(name)
+            if existing is None or (is_latest and not existing[0]):
+                deduped[name] = (is_latest, entry)
+
+        return [entry for _, entry in deduped.values()]
+
+    def search_github(
+        self,
+        query: str,
+        limit: int = 20,
+        bypass_cache: bool = False,
+    ) -> list[RegistryEntry]:
+        cache_path = self._cache_file_path("github", query, limit)
+        if not bypass_cache:
+            cached = self._read_cache(cache_path)
+            if cached is not None:
+                return cached
+
+        headers: dict[str, str] = {
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "agentpm",
+        }
+        if self._github_token:
+            headers["Authorization"] = f"Bearer {self._github_token}"
+
+        search_expression = (
+            f"{query} topic:agent-plugin OR {query} topic:agent-skills OR {query} plugin.json"
+        )
+        response = self._client.get(
+            GITHUB_REPO_SEARCH_URL,
+            params={"q": search_expression, "per_page": limit},
+            headers=headers,
+        )
+        response.raise_for_status()
+        payload: object = response.json()
+        if not isinstance(payload, dict):
+            return []
+
+        raw_items = payload.get("items")
+        if not isinstance(raw_items, list):
+            return []
+
+        results: list[RegistryEntry] = []
+        for repo in raw_items:
+            if not isinstance(repo, dict):
+                continue
+            full_name = repo.get("full_name")
+            if not isinstance(full_name, str) or not full_name.strip():
+                continue
+            raw_topics = repo.get("topics")
+            topics = (
+                [topic for topic in raw_topics if isinstance(topic, str)]
+                if isinstance(raw_topics, list)
+                else []
+            )
+            description = repo.get("description")
+            html_url = repo.get("html_url")
+            results.append(
+                RegistryEntry(
+                    name=full_name,
+                    item_type=_classify_github_repo(topics),
+                    transport="n/a",
+                    source="GitHub",
+                    description=description if isinstance(description, str) else "",
+                    url=html_url if isinstance(html_url, str) else None,
+                )
+            )
+
+        self._write_cache(cache_path, results)
+        return results
+
+    def search(
+        self,
+        query: str,
+        limit: int = 20,
+        bypass_cache: bool = False,
+    ) -> SearchResponse:
+        results: list[RegistryEntry] = []
+        warnings: list[str] = []
+
+        try:
+            results.extend(self.search_mcp_registry(query, limit=limit))
+        except httpx.HTTPError as exc:
+            warnings.append(f"MCP Registry query failed: {exc}")
+
+        try:
+            results.extend(self.search_github(query, limit=limit, bypass_cache=bypass_cache))
+        except httpx.HTTPError as exc:
+            warnings.append(f"GitHub search query failed: {exc}")
+
+        return SearchResponse(query=query, results=results, warnings=warnings)
+
+
+def search_registry(
+    query: str,
+    limit: int = 20,
+    bypass_cache: bool = False,
+) -> SearchResponse:
+    with RegistryService() as service:
+        return service.search(query, limit=limit, bypass_cache=bypass_cache)
+
+
+__all__: list[str] = [
+    "DEFAULT_CACHE_TTL_SECONDS",
+    "GITHUB_REPO_SEARCH_URL",
+    "MCP_REGISTRY_URL",
+    "OFFICIAL_REGISTRY_META_KEY",
+    "RegistryService",
+    "search_registry",
+]
