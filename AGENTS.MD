@@ -18,3 +18,8 @@
 - Strict type hints across all modules.
 - Isolate network/filesystem I/O inside `services/` and client config adapters inside `adapters/`.
 - Execute only ONE phase from `PLAN.md` per session and run its verification command before finishing.
+
+## Bundle Security & Portability Rules
+- NEVER write raw secret values, tokens, passwords, or machine-specific home paths (`/Users/...`, `C:\Users\...`) into an exported `agentpm-bundle.json`.
+- Detect secret-like env keys (`KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `AUTH`) and export only their key names under `required_env`.
+- Installing a bundle must preview all MCP servers, commands, and required env vars and require user confirmation before writing to client configs.
