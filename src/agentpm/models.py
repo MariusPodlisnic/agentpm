@@ -1,5 +1,5 @@
 from pathlib import Path
-from typing import Literal, Self
+from typing import Any, Literal, Self
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -159,7 +159,78 @@ class UninstallResult(BaseModel):
     backups: dict[str, Path] = Field(default_factory=dict)
 
 
+class BundleMcpServer(BaseModel):
+    name: str
+    transport: TransportType = "stdio"
+    command: str | None = None
+    args: list[str] = Field(default_factory=list)
+    cwd: str | None = None
+    url: str | None = None
+    headers: dict[str, str] = Field(default_factory=dict)
+    required_env: list[str] = Field(default_factory=list)
+
+
+class BundlePluginEntry(BaseModel):
+    name: str
+    source: str
+    skills: list[str] = Field(default_factory=list)
+
+
+class BundleManifest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="allow")
+
+    schema_url: str = Field(
+        default="https://agentplugins.dev/schemas/bundle.v1.json",
+        alias="$schema",
+    )
+    name: str = Field(min_length=1)
+    version: str = "1.0.0"
+    description: str = ""
+    plugins: list[BundlePluginEntry] = Field(default_factory=list)
+    skills: list[str] = Field(default_factory=list)
+    mcp_servers: dict[str, BundleMcpServer] = Field(default_factory=dict)
+    required_env: list[str] = Field(default_factory=list)
+
+
+class BundleLockEntry(BaseModel):
+    name: str
+    source: str
+    active: bool = False
+    clients: list[str] = Field(default_factory=list)
+    server_names: list[str] = Field(default_factory=list)
+    plugin_names: list[str] = Field(default_factory=list)
+    servers: dict[str, dict[str, Any]] = Field(default_factory=dict)
+
+
+class BundleLock(BaseModel):
+    active_bundle: str | None = None
+    bundles: dict[str, BundleLockEntry] = Field(default_factory=dict)
+
+
+class BundleInstallResult(BaseModel):
+    name: str
+    cancelled: bool = False
+    installed_plugins: list[str] = Field(default_factory=list)
+    synced_servers: list[str] = Field(default_factory=list)
+    synced_clients: list[str] = Field(default_factory=list)
+    backups: dict[str, Path] = Field(default_factory=dict)
+
+
+class BundleSwitchResult(BaseModel):
+    active_bundle: str | None
+    deactivated_bundles: list[str] = Field(default_factory=list)
+    updated_clients: list[str] = Field(default_factory=list)
+    backups: dict[str, Path] = Field(default_factory=dict)
+
+
 __all__: list[str] = [
+    "BundleInstallResult",
+    "BundleLock",
+    "BundleLockEntry",
+    "BundleManifest",
+    "BundleMcpServer",
+    "BundlePluginEntry",
+    "BundleSwitchResult",
     "InstallResult",
     "InstallState",
     "InstalledPluginRecord",
