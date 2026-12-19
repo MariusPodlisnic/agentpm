@@ -1,22 +1,41 @@
+import inspect
+from collections.abc import Callable
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 import typer
 from rich.console import Console
 from rich.table import Table
 
-from agentpm.adapters import ConfigFormatError, resolve_target_adapters
-from agentpm.models import BundleManifest
+from agentpm.adapters import (
+    BackupNotFoundError,
+    ConfigFormatError,
+    resolve_target_adapters,
+    resolve_target_adapters_with_warnings,
+)
+from agentpm.models import (
+    BundleManifest,
+    DoctorReport,
+    InstallScope,
+    RollbackClientResult,
+    SearchItemFilter,
+)
 from agentpm.services.bundles import (
     DEFAULT_BUNDLE_FILENAME,
     BundleError,
     activate_bundle,
     export_bundle,
     install_bundle,
+    is_curated_bundle_name,
     list_bundles,
 )
 from agentpm.services.doctor import DEFAULT_HANDSHAKE_TIMEOUT_SECONDS, run_doctor
-from agentpm.services.installer import InstallError, install_plugin, uninstall_plugin
+from agentpm.services.installer import (
+    InstallError,
+    install_plugin,
+    list_installed,
+    uninstall_plugin,
+)
 from agentpm.services.registry import search_registry
 from agentpm.services.validator import validate_plugin
 from agentpm.ui.app import launch_tui
@@ -51,6 +70,10 @@ def _prompt_secret_env(server_name: str, env_key: str) -> str:
     )
 
 
+def _collect_bundle_skill_names(bundle: BundleManifest) -> list[str]:
+    return list(dict.fromkeys([*bundle.skills, *(entry.name for entry in bundle.skill_sources)]))
+
+
 def _preview_bundle(bundle: BundleManifest) -> None:
     table = Table(title=f"Bundle Preview: {bundle.name} (v{bundle.version})")
     table.add_column("MCP Server", style="cyan")
@@ -75,6 +98,18 @@ def _preview_bundle(bundle: BundleManifest) -> None:
         plugin_names = ", ".join(plugin.name for plugin in bundle.plugins)
         console.print(f"[cyan]Plugins:[/cyan] {plugin_names}")
 
+    skill_names = _collect_bundle_skill_names(bundle)
+    if skill_names:
+        console.print(f"[cyan]Skills:[/cyan] {', '.join(skill_names)}")
+
+    if bundle.prerequisites:
+        prereqs = ", ".join(prereq.command for prereq in bundle.prerequisites)
+        console.print(f"[cyan]Prerequisites:[/cyan] {prereqs}")
+
+    if bundle.port_checks:
+        ports = ", ".join(f"{chk.name} ({chk.host}:{chk.port})" for chk in bundle.port_checks)
+        console.print(f"[cyan]Port Checks:[/cyan] {ports}")
+
     if bundle.required_env:
         console.print(f"[yellow]Required env vars:[/yellow] {', '.join(bundle.required_env)}")
 
@@ -86,6 +121,136 @@ def _confirm_bundle_install(bundle: BundleManifest) -> bool:
             default=False,
         )
     )
+
+
+def _render_doctor_report(report: DoctorReport) -> None:
+    if not report.checks:
+        console.print("[yellow]No configured MCP servers or installed skills found.[/yellow]")
+        return
+
+    table = Table(title="AgentPM Doctor Diagnostics")
+    table.add_column("Status", no_wrap=True)
+    table.add_column("Category", style="cyan", no_wrap=True)
+    table.add_column("Target", style="magenta")
+    table.add_column("Details")
+
+    for check in report.checks:
+        if check.status == "pass":
+            status_cell = "[green]PASS[/green]"
+        elif check.status == "warn":
+            status_cell = "[yellow]WARN[/yellow]"
+        else:
+            status_cell = "[red]FAIL[/red]"
+        table.add_row(status_cell, check.category, check.target, check.detail)
+
+    console.print(table)
+    console.print(
+        f"Summary: [green]{report.passed_count} passed[/green], "
+        f"[red]{report.failed_count} failed[/red]"
+    )
+
+    if report.has_failures:
+        raise typer.Exit(code=1)
+
+
+def _accepts_kwarg(fn: Callable[..., object], kwarg: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return kwarg in params or any(
+        param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+    )
+
+
+def _run_verify(
+    synced_clients: list[str],
+    target_clients: list[str] | None,
+    scope: Literal["global", "project", "all"] = "all",
+) -> None:
+    clients_arg = synced_clients or target_clients
+    try:
+        if scope != "all" and _accepts_kwarg(run_doctor, "scope"):
+            report = run_doctor(target_clients=clients_arg, scope=scope)
+        else:
+            report = run_doctor(target_clients=clients_arg)
+    except ValueError as exc:
+        console.print(f"[red]Doctor verification failed: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
+    _render_doctor_report(report)
+
+
+def _run_bundle_install(
+    source: str,
+    target_clients: list[str] | None,
+    *,
+    scope: InstallScope = "global",
+    write_secrets: bool = False,
+    verify: bool = False,
+) -> None:
+    effective_write_secrets: bool | None = (
+        True if write_secrets else (False if scope == "project" else None)
+    )
+    try:
+        if scope == "global" and not write_secrets:
+            result = install_bundle(
+                source,
+                target_clients=target_clients,
+                preview=_preview_bundle,
+                confirm=_confirm_bundle_install,
+                secret_prompt=_prompt_secret_env,
+            )
+        else:
+            result = install_bundle(
+                source,
+                target_clients=target_clients,
+                preview=_preview_bundle,
+                confirm=_confirm_bundle_install,
+                secret_prompt=_prompt_secret_env,
+                scope=scope,
+                write_secrets=effective_write_secrets,
+            )
+    except (BundleError, InstallError, ConfigFormatError, ValueError) as exc:
+        console.print(f"[red]Bundle install failed: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    if result.cancelled:
+        console.print(f"[yellow]Cancelled installation of bundle '{result.name}'.[/yellow]")
+        return
+
+    summary = Table(title=f"Installed Bundle: {result.name}")
+    summary.add_column("Field", style="cyan", no_wrap=True)
+    summary.add_column("Value", style="green")
+    summary.add_row("Scope", result.scope)
+    summary.add_row(
+        "MCP Servers",
+        ", ".join(result.synced_servers) if result.synced_servers else "none",
+    )
+    summary.add_row(
+        "Skills",
+        ", ".join(result.synced_skills) if result.synced_skills else "none",
+    )
+    summary.add_row(
+        "Synced Clients",
+        ", ".join(result.synced_clients) if result.synced_clients else "none",
+    )
+    if result.backups:
+        summary.add_row(
+            "Backups",
+            ", ".join(str(path) for path in result.backups.values()),
+        )
+    console.print(summary)
+
+    for warning in result.warnings:
+        console.print(f"[yellow]Warning: {warning}[/yellow]")
+
+    if result.post_install_notes:
+        console.print("[cyan]Post-install notes:[/cyan]")
+        for note in result.post_install_notes:
+            console.print(f"  - {note}")
+
+    if verify:
+        _run_verify(result.synced_clients, target_clients, scope=scope)
 
 
 @app.callback()
@@ -128,7 +293,7 @@ def validate(
 def search(
     query: Annotated[
         str,
-        typer.Argument(help="Search query for MCP servers, skills, and plugins."),
+        typer.Argument(help="Search query for MCP servers, skills, plugins, and bundles."),
     ],
     limit: Annotated[
         int,
@@ -138,8 +303,20 @@ def search(
         bool,
         typer.Option("--no-cache", help="Bypass the local GitHub search cache."),
     ] = False,
+    item_type: Annotated[
+        SearchItemFilter,
+        typer.Option(
+            "--type",
+            help="Filter results by type (all, mcp, skill, plugin, bundle).",
+        ),
+    ] = "all",
 ) -> None:
-    response = search_registry(query, limit=limit, bypass_cache=no_cache)
+    response = search_registry(
+        query,
+        limit=limit,
+        bypass_cache=no_cache,
+        item_type=item_type,
+    )
 
     if response.results:
         table = Table(title=f"Search Results: {response.query}")
@@ -173,13 +350,46 @@ def install(
             help="Comma-separated target clients (e.g. cursor,claude,antigravity).",
         ),
     ] = None,
+    scope: Annotated[
+        InstallScope,
+        typer.Option("--scope", help="Install scope (global or project)."),
+    ] = "global",
+    write_secrets: Annotated[
+        bool,
+        typer.Option(
+            "--write-secrets",
+            help="Write resolved env secrets directly into client configs.",
+        ),
+    ] = False,
+    verify: Annotated[
+        bool,
+        typer.Option(
+            "--verify",
+            help="Run agentpm doctor verification after install.",
+        ),
+    ] = False,
 ) -> None:
     target_clients = _parse_client_list(to)
+    if not Path(name).expanduser().exists() and is_curated_bundle_name(name):
+        _run_bundle_install(
+            name,
+            target_clients=target_clients,
+            scope=scope,
+            write_secrets=write_secrets,
+            verify=verify,
+        )
+        return
+
+    effective_write_secrets: bool | None = (
+        True if write_secrets else (False if scope == "project" else None)
+    )
     try:
         result = install_plugin(
             name,
             target_clients=target_clients,
             secret_prompt=_prompt_secret_env,
+            scope=scope,
+            write_secrets=effective_write_secrets,
         )
     except (InstallError, ConfigFormatError, ValueError) as exc:
         console.print(f"[red]Install failed: {exc}[/red]")
@@ -188,11 +398,16 @@ def install(
     summary = Table(title=f"Installed Plugin: {result.name}")
     summary.add_column("Field", style="cyan", no_wrap=True)
     summary.add_column("Value", style="green")
+    summary.add_row("Scope", result.scope)
     summary.add_row("Plugin Root", str(result.install_path))
     summary.add_row("Plugin Data", str(result.data_path))
     summary.add_row(
         "MCP Servers",
         ", ".join(result.synced_servers) if result.synced_servers else "none",
+    )
+    summary.add_row(
+        "Skills",
+        ", ".join(result.synced_skills) if result.synced_skills else "none",
     )
     summary.add_row(
         "Synced Clients",
@@ -204,6 +419,12 @@ def install(
             ", ".join(str(path) for path in result.backups.values()),
         )
     console.print(summary)
+
+    for warning in result.warnings:
+        console.print(f"[yellow]Warning: {warning}[/yellow]")
+
+    if verify:
+        _run_verify(result.synced_clients, target_clients, scope=scope)
 
 
 @app.command()
@@ -219,10 +440,14 @@ def uninstall(
             help="Comma-separated target clients to remove MCP servers from.",
         ),
     ] = None,
+    scope: Annotated[
+        InstallScope,
+        typer.Option("--scope", help="Install scope (global or project)."),
+    ] = "global",
 ) -> None:
     target_clients = _parse_client_list(from_clients)
     try:
-        result = uninstall_plugin(name, target_clients=target_clients)
+        result = uninstall_plugin(name, target_clients=target_clients, scope=scope)
     except (InstallError, ConfigFormatError, ValueError) as exc:
         console.print(f"[red]Uninstall failed: {exc}[/red]")
         raise typer.Exit(code=1) from exc
@@ -239,12 +464,54 @@ def uninstall(
         summary.add_row("Removed Servers", removed_desc)
     else:
         summary.add_row("Removed Servers", "none")
+    if result.removed_skills:
+        skills_desc = ", ".join(
+            f"{client}: {', '.join(skills)}"
+            for client, skills in result.removed_skills.items()
+        )
+        summary.add_row("Removed Skills", skills_desc)
+    else:
+        summary.add_row("Removed Skills", "none")
     if result.backups:
         summary.add_row(
             "Backups",
             ", ".join(str(path) for path in result.backups.values()),
         )
     console.print(summary)
+
+
+@app.command("list")
+def list_installed_cmd(
+    scope: Annotated[
+        Literal["global", "project", "all"],
+        typer.Option(
+            "--scope",
+            help="Filter installed plugins by scope (global, project, or all).",
+        ),
+    ] = "all",
+) -> None:
+    try:
+        records = list_installed(scope=scope)
+    except ValueError as exc:
+        console.print(f"[red]List failed: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    if not records:
+        console.print("[yellow]No plugins installed.[/yellow]")
+        return
+
+    table = Table(title="Installed Plugins")
+    table.add_column("Name", style="cyan")
+    table.add_column("Scope", style="magenta", no_wrap=True)
+    table.add_column("Servers", style="green")
+    table.add_column("Skills", style="blue")
+    table.add_column("Clients", style="yellow")
+    for record in records:
+        servers = ", ".join(record.server_names) if record.server_names else "none"
+        skills = ", ".join(record.skill_names) if record.skill_names else "none"
+        clients = ", ".join(record.clients) if record.clients else "none"
+        table.add_row(record.name, record.scope, servers, skills, clients)
+    console.print(table)
 
 
 @bundle_app.command("export")
@@ -261,10 +528,24 @@ def bundle_export(
         str | None,
         typer.Option("--clients", help="Comma-separated clients to export from."),
     ] = None,
+    scope: Annotated[
+        InstallScope,
+        typer.Option("--scope", help="Install scope (global or project)."),
+    ] = "global",
 ) -> None:
+    parsed_clients = _parse_client_list(clients)
     try:
-        adapters = resolve_target_adapters(_parse_client_list(clients))
-        bundle = export_bundle(adapters, name, output)
+        if scope == "global":
+            adapters = resolve_target_adapters(parsed_clients)
+            bundle = export_bundle(adapters, name, output)
+        else:
+            adapters, warnings = resolve_target_adapters_with_warnings(
+                parsed_clients,
+                scope=scope,
+            )
+            for warning in warnings:
+                console.print(f"[yellow]Warning: {warning}[/yellow]")
+            bundle = export_bundle(adapters, name, output, scope=scope)
     except (BundleError, ConfigFormatError, ValueError) as exc:
         console.print(f"[red]Bundle export failed: {exc}[/red]")
         raise typer.Exit(code=1) from exc
@@ -272,9 +553,11 @@ def bundle_export(
     summary = Table(title=f"Exported Bundle: {bundle.name}")
     summary.add_column("Field", style="cyan", no_wrap=True)
     summary.add_column("Value", style="green")
+    summary.add_row("Scope", scope)
     summary.add_row("Output File", str(output))
     summary.add_row("MCP Servers", str(len(bundle.mcp_servers)))
     summary.add_row("Plugins", str(len(bundle.plugins)))
+    summary.add_row("Skills", str(len(_collect_bundle_skill_names(bundle))))
     summary.add_row(
         "Required Env",
         ", ".join(bundle.required_env) if bundle.required_env else "none",
@@ -295,41 +578,32 @@ def bundle_install(
             help="Comma-separated target clients (e.g. cursor,claude,antigravity).",
         ),
     ] = None,
+    scope: Annotated[
+        InstallScope,
+        typer.Option("--scope", help="Install scope (global or project)."),
+    ] = "global",
+    write_secrets: Annotated[
+        bool,
+        typer.Option(
+            "--write-secrets",
+            help="Write resolved env secrets directly into client configs.",
+        ),
+    ] = False,
+    verify: Annotated[
+        bool,
+        typer.Option(
+            "--verify",
+            help="Run agentpm doctor verification after install.",
+        ),
+    ] = False,
 ) -> None:
-    target_clients = _parse_client_list(to)
-    try:
-        result = install_bundle(
-            source,
-            target_clients=target_clients,
-            preview=_preview_bundle,
-            confirm=_confirm_bundle_install,
-            secret_prompt=_prompt_secret_env,
-        )
-    except (BundleError, InstallError, ConfigFormatError, ValueError) as exc:
-        console.print(f"[red]Bundle install failed: {exc}[/red]")
-        raise typer.Exit(code=1) from exc
-
-    if result.cancelled:
-        console.print(f"[yellow]Cancelled installation of bundle '{result.name}'.[/yellow]")
-        return
-
-    summary = Table(title=f"Installed Bundle: {result.name}")
-    summary.add_column("Field", style="cyan", no_wrap=True)
-    summary.add_column("Value", style="green")
-    summary.add_row(
-        "MCP Servers",
-        ", ".join(result.synced_servers) if result.synced_servers else "none",
+    _run_bundle_install(
+        source,
+        target_clients=_parse_client_list(to),
+        scope=scope,
+        write_secrets=write_secrets,
+        verify=verify,
     )
-    summary.add_row(
-        "Synced Clients",
-        ", ".join(result.synced_clients) if result.synced_clients else "none",
-    )
-    if result.backups:
-        summary.add_row(
-            "Backups",
-            ", ".join(str(path) for path in result.backups.values()),
-        )
-    console.print(summary)
 
 
 @bundle_app.command("use")
@@ -338,9 +612,13 @@ def bundle_use(
         str,
         typer.Argument(help="Installed bundle name to activate."),
     ],
+    scope: Annotated[
+        InstallScope,
+        typer.Option("--scope", help="Install scope (global or project)."),
+    ] = "global",
 ) -> None:
     try:
-        result = activate_bundle(name)
+        result = activate_bundle(name) if scope == "global" else activate_bundle(name, scope=scope)
     except (BundleError, ConfigFormatError, ValueError) as exc:
         console.print(f"[red]Bundle switch failed: {exc}[/red]")
         raise typer.Exit(code=1) from exc
@@ -348,6 +626,7 @@ def bundle_use(
     summary = Table(title=f"Active Bundle: {result.active_bundle}")
     summary.add_column("Field", style="cyan", no_wrap=True)
     summary.add_column("Value", style="green")
+    summary.add_row("Scope", scope)
     summary.add_row(
         "Deactivated",
         ", ".join(result.deactivated_bundles) if result.deactivated_bundles else "none",
@@ -360,22 +639,35 @@ def bundle_use(
 
 
 @bundle_app.command("list")
-def bundle_list() -> None:
-    lock = list_bundles()
+def bundle_list(
+    scope: Annotated[
+        InstallScope,
+        typer.Option("--scope", help="Install scope (global or project)."),
+    ] = "global",
+) -> None:
+    try:
+        lock = list_bundles() if scope == "global" else list_bundles(scope=scope)
+    except ValueError as exc:
+        console.print(f"[red]Bundle list failed: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
     if not lock.bundles:
         console.print("[yellow]No bundles installed.[/yellow]")
         return
 
     table = Table(title="Installed Bundles")
     table.add_column("Name", style="cyan")
+    table.add_column("Scope", style="blue", no_wrap=True)
     table.add_column("Status", style="magenta", no_wrap=True)
     table.add_column("Servers", style="green")
+    table.add_column("Skills", style="cyan")
     table.add_column("Clients", style="yellow")
     for entry in lock.bundles.values():
         status = "active" if entry.active else "inactive"
         servers = ", ".join(entry.server_names) if entry.server_names else "none"
+        skills = ", ".join(entry.skill_names) if entry.skill_names else "none"
         clients = ", ".join(entry.clients) if entry.clients else "none"
-        table.add_row(entry.name, status, servers, clients)
+        table.add_row(entry.name, entry.scope, status, servers, skills, clients)
     console.print(table)
 
 
@@ -385,6 +677,10 @@ def doctor(
         str | None,
         typer.Option("--clients", help="Comma-separated clients to diagnose."),
     ] = None,
+    scope: Annotated[
+        Literal["global", "project", "all"],
+        typer.Option("--scope", help="Diagnostic scope (global, project, or all)."),
+    ] = "all",
     timeout: Annotated[
         float,
         typer.Option(
@@ -395,42 +691,98 @@ def doctor(
         ),
     ] = DEFAULT_HANDSHAKE_TIMEOUT_SECONDS,
 ) -> None:
+    parsed_clients = _parse_client_list(clients)
     try:
-        report = run_doctor(
-            target_clients=_parse_client_list(clients),
-            handshake_timeout=timeout,
-        )
+        if scope == "all":
+            report = run_doctor(
+                target_clients=parsed_clients,
+                handshake_timeout=timeout,
+            )
+        else:
+            report = run_doctor(
+                target_clients=parsed_clients,
+                scope=scope,
+                handshake_timeout=timeout,
+            )
     except ValueError as exc:
         console.print(f"[red]Doctor failed: {exc}[/red]")
         raise typer.Exit(code=1) from exc
 
-    if not report.checks:
-        console.print("[yellow]No configured MCP servers or installed skills found.[/yellow]")
-        return
+    _render_doctor_report(report)
 
-    table = Table(title="AgentPM Doctor Diagnostics")
-    table.add_column("Status", no_wrap=True)
-    table.add_column("Category", style="cyan", no_wrap=True)
-    table.add_column("Target", style="magenta")
-    table.add_column("Details")
 
-    for check in report.checks:
-        if check.status == "pass":
-            status_cell = "[green]PASS[/green]"
-        elif check.status == "warn":
-            status_cell = "[yellow]WARN[/yellow]"
-        else:
-            status_cell = "[red]FAIL[/red]"
-        table.add_row(status_cell, check.category, check.target, check.detail)
+@app.command()
+def rollback(
+    clients: Annotated[
+        str | None,
+        typer.Option("--clients", help="Comma-separated clients to roll back."),
+    ] = None,
+    scope: Annotated[
+        InstallScope,
+        typer.Option("--scope", help="Config scope to roll back (global or project)."),
+    ] = "global",
+    yes: Annotated[
+        bool,
+        typer.Option("--yes", "-y", help="Confirm rollback without prompting."),
+    ] = False,
+) -> None:
+    target_clients = _parse_client_list(clients)
+    try:
+        adapters, warnings = resolve_target_adapters_with_warnings(
+            target_clients,
+            scope=scope,
+        )
+    except ValueError as exc:
+        console.print(f"[red]Rollback failed: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
 
-    console.print(table)
-    console.print(
-        f"Summary: [green]{report.passed_count} passed[/green], "
-        f"[red]{report.failed_count} failed[/red]"
-    )
+    for warning in warnings:
+        console.print(f"[yellow]Warning: {warning}[/yellow]")
 
-    if report.has_failures:
+    if not adapters:
+        console.print("[red]No matching clients found to roll back.[/red]")
         raise typer.Exit(code=1)
+
+    if not yes:
+        client_names = ", ".join(adapter.client_name for adapter in adapters)
+        confirmed = typer.confirm(
+            f"Restore .bak config and skill backups for {client_names} ({scope} scope)?",
+            default=False,
+        )
+        if not confirmed:
+            console.print("[yellow]Rollback cancelled.[/yellow]")
+            return
+
+    results: list[RollbackClientResult] = []
+    missing_messages: list[str] = []
+    for adapter in adapters:
+        try:
+            results.append(adapter.rollback())
+        except BackupNotFoundError as exc:
+            missing_messages.append(str(exc))
+        except (ConfigFormatError, OSError, ValueError) as exc:
+            console.print(f"[red]Rollback failed: {exc}[/red]")
+            raise typer.Exit(code=1) from exc
+
+    if not results:
+        for message in missing_messages:
+            console.print(f"[red]{message}[/red]")
+        if not missing_messages:
+            console.print("[red]No config or skill backups found.[/red]")
+        raise typer.Exit(code=1)
+
+    for message in missing_messages:
+        console.print(f"[yellow]{message}[/yellow]")
+
+    table = Table(title=f"Rollback Summary ({scope})")
+    table.add_column("Client", style="cyan", no_wrap=True)
+    table.add_column("Restored Config", style="green")
+    table.add_column("Restored Skills", style="yellow")
+    for item in results:
+        config_cell = str(item.restored_config) if item.restored_config is not None else "none"
+        skills_cell = ", ".join(item.restored_skills) if item.restored_skills else "none"
+        table.add_row(item.client, config_cell, skills_cell)
+    console.print(table)
 
 
 __all__: list[str] = [
@@ -442,7 +794,9 @@ __all__: list[str] = [
     "bundle_use",
     "doctor",
     "install",
+    "list_installed_cmd",
     "main",
+    "rollback",
     "search",
     "uninstall",
     "validate",

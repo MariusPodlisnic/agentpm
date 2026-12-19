@@ -1,0 +1,40 @@
+{
+  "$schema": "https://agentplugins.dev/schemas/bundle.v1.json",
+  "name": "fullstack-dev",
+  "version": "1.0.0",
+  "description": "GitHub and PostgreSQL MCP stack for full-stack software engineering.",
+  "plugins": [],
+  "skills": [],
+  "mcp_servers": {
+    "github": {
+      "name": "github",
+      "transport": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-github"
+      ],
+      "headers": {},
+      "required_env": [
+        "GITHUB_PERSONAL_ACCESS_TOKEN"
+      ]
+    },
+    "postgres": {
+      "name": "postgres",
+      "transport": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-postgres"
+      ],
+      "headers": {},
+      "required_env": [
+        "POSTGRES_CONNECTION_STRING"
+      ]
+    }
+  },
+  "required_env": [
+    "GITHUB_PERSONAL_ACCESS_TOKEN",
+    "POSTGRES_CONNECTION_STRING"
+  ]
+}
