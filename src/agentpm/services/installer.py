@@ -14,6 +14,7 @@ from pydantic import ValidationError
 
 from agentpm.adapters import ClientAdapter, resolve_target_adapters_with_warnings
 from agentpm.models import (
+    BundleLock,
     InstalledPluginRecord,
     InstallResult,
     InstallScope,
@@ -39,7 +40,8 @@ SecretPrompt = Callable[[str, str], str]
 
 _PLUGIN_SCHEMA_URL: str = "https://agentplugins.dev/schemas/plugin.v1.json"
 _SAFE_PLUGIN_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
-_ENV_PLACEHOLDER_RE = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_]*\}$")
+_ENV_PLACEHOLDER_RE = re.compile(r"^\$\{(?:env:)?([A-Za-z_][A-Za-z0-9_]*)\}$")
+_EMBEDDED_ENV_PLACEHOLDER_RE = re.compile(r"\$\{(?:env:)?([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
 class InstallError(RuntimeError):
@@ -187,6 +189,30 @@ def _needs_secret_value(value: str) -> bool:
     return not stripped or bool(_ENV_PLACEHOLDER_RE.match(stripped))
 
 
+def _extract_env_var_name(env_key: str, env_value: str) -> str:
+    match = _ENV_PLACEHOLDER_RE.match(env_value.strip())
+    return match.group(1) if match is not None else env_key
+
+
+def _resolve_secret_value(
+    server_name: str,
+    var_name: str,
+    secret_prompt: SecretPrompt | None,
+) -> str:
+    if secret_prompt is not None:
+        entered = secret_prompt(server_name, var_name)
+        if not entered.strip():
+            raise MissingEnvSecretError(
+                f"Missing required secret '{var_name}' for server '{server_name}'"
+            )
+        return entered
+    if var_name in os.environ and os.environ[var_name].strip():
+        return os.environ[var_name]
+    raise MissingEnvSecretError(
+        f"Missing required environment variable '{var_name}' for server '{server_name}'"
+    )
+
+
 def resolve_mcp_env_secrets(
     mcp_config: McpConfig,
     secret_prompt: SecretPrompt | None = None,
@@ -197,24 +223,30 @@ def resolve_mcp_env_secrets(
         resolved_env: dict[str, str] = {}
         for env_key, env_value in server.env.items():
             if _needs_secret_value(env_value):
-                if secret_prompt is not None:
-                    entered = secret_prompt(server_name, env_key)
-                    if not entered.strip():
-                        raise MissingEnvSecretError(
-                            f"Missing required secret '{env_key}' for server '{server_name}'"
-                        )
-                    resolved_env[env_key] = entered
-                elif env_key in os.environ and os.environ[env_key].strip():
-                    resolved_env[env_key] = os.environ[env_key]
-                else:
-                    raise MissingEnvSecretError(
-                        f"Missing required environment variable '{env_key}' "
-                        f"for server '{server_name}'"
-                    )
+                var_name = _extract_env_var_name(env_key, env_value)
+                resolved_env[env_key] = _resolve_secret_value(
+                    server_name,
+                    var_name,
+                    secret_prompt,
+                )
             else:
                 resolved_env[env_key] = env_value
 
-        resolved_servers[server_name] = server.model_copy(update={"env": resolved_env})
+        def _replace_header_match(
+            match: re.Match[str],
+            *,
+            current_server: str = server_name,
+        ) -> str:
+            return _resolve_secret_value(current_server, match.group(1), secret_prompt)
+
+        resolved_headers = {
+            header_key: _EMBEDDED_ENV_PLACEHOLDER_RE.sub(_replace_header_match, header_val)
+            for header_key, header_val in server.headers.items()
+        }
+
+        resolved_servers[server_name] = server.model_copy(
+            update={"env": resolved_env, "headers": resolved_headers}
+        )
 
     return mcp_config.model_copy(update={"mcp_servers": resolved_servers})
 
@@ -254,17 +286,16 @@ def _serialize_servers_for_adapter(
     for server_name, server in mcp_config.mcp_servers.items():
         formatted_env = {
             env_key: (
-                adapter.format_env_ref(env_key)
+                adapter.format_env_ref(_extract_env_var_name(env_key, env_value))
                 if _needs_secret_value(env_value)
                 else env_value
             )
             for env_key, env_value in server.env.items()
         }
         formatted_headers = {
-            header_key: (
-                adapter.format_env_ref(header_val.strip()[2:-1])
-                if _ENV_PLACEHOLDER_RE.match(header_val.strip())
-                else header_val
+            header_key: _EMBEDDED_ENV_PLACEHOLDER_RE.sub(
+                lambda match: adapter.format_env_ref(match.group(1)),
+                header_val,
             )
             for header_key, header_val in server.headers.items()
         }
@@ -961,6 +992,18 @@ class PluginInstaller:
             if other_name != plugin_name
             for skill_name in other_record.skill_names
         }
+        bundle_lock_path = self._base_dir / "bundle-lock.json"
+        if bundle_lock_path.is_file():
+            try:
+                bundle_lock = BundleLock.model_validate_json(
+                    bundle_lock_path.read_text(encoding="utf-8")
+                )
+            except (OSError, ValidationError, ValueError):
+                bundle_lock = None
+            if bundle_lock is not None:
+                for bundle_entry in bundle_lock.bundles.values():
+                    if bundle_entry.active:
+                        protected_skills.update(bundle_entry.skill_names)
         removable_skills = [s for s in skill_names if s not in protected_skills]
 
         removed_servers: dict[str, list[str]] = {}

@@ -1173,3 +1173,47 @@ def test_bundle_switch_and_reinstall_clean_previously_targeted_clients_when_narr
     assert "srv-a" not in json.loads(
         (project / ".vscode" / "mcp.json").read_text(encoding="utf-8")
     )["servers"]
+
+
+def test_install_bundle_raises_when_multi_skill_source_does_not_match_entry_name(
+    tmp_path: Path,
+) -> None:
+    multi_skill_repo = tmp_path / "multi-skills"
+    for skill_name in ("alpha", "beta"):
+        skill_dir = multi_skill_repo / "skills" / skill_name
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(
+            f"---\nname: {skill_name}\ndescription: Skill {skill_name}.\n---\n",
+            encoding="utf-8",
+        )
+
+    project = tmp_path / "proj"
+    project.mkdir()
+    cursor = CursorAdapter(scope="project", project_dir=project, home_dir=tmp_path)
+
+    bundle_path = tmp_path / "missing-skill-bundle.json"
+    bundle_path.write_text(
+        json.dumps(
+            {
+                "name": "bad-skill-bundle",
+                "skill_sources": [
+                    {"name": "nonexistent-skill", "source": str(multi_skill_repo)}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(BundleError, match="Skill 'nonexistent-skill' not found"):
+        install_bundle(
+            str(bundle_path),
+            adapters=[cursor],
+            confirm=lambda _: True,
+            scope="project",
+            project_dir=project,
+        )
+
+    assert not (project / ".cursor" / "skills" / "alpha").exists()
+    assert not (project / ".cursor" / "skills" / "beta").exists()
+    staged_dir = project / ".agentpm" / "plugins" / "bundle--bad-skill-bundle--nonexistent-skill"
+    assert not staged_dir.exists()

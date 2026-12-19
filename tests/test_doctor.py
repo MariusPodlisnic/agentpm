@@ -6,7 +6,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from agentpm.adapters import CursorAdapter
+from agentpm.adapters import ClaudeAdapter, CursorAdapter
 from agentpm.models import (
     BundleLock,
     BundleLockEntry,
@@ -475,13 +475,8 @@ def test_doctor_project_scope_inspects_project_config_skills_and_bundle_lock(
     assert "skills / global-skill" in all_targets
     assert "proj-bundle / missing-proj-tool-xyz" in all_targets
 
-    claude_cfg = (
-        home_dir
-        / "Library"
-        / "Application Support"
-        / "Claude"
-        / "claude_desktop_config.json"
-    )
+    claude_cfg = ClaudeAdapter(home_dir=home_dir).config_path
+    assert claude_cfg is not None
     claude_cfg.parent.mkdir(parents=True, exist_ok=True)
     claude_cfg.write_text(json.dumps({"mcpServers": {}}), encoding="utf-8")
     claude_all_report = run_doctor(
@@ -490,3 +485,19 @@ def test_doctor_project_scope_inspects_project_config_skills_and_bundle_lock(
         project_dir=project_dir,
     )
     assert "skills / proj-skill" in {check.target for check in claude_all_report.checks}
+
+
+def test_doctor_reports_failure_for_malformed_bundle_lock(tmp_path: Path) -> None:
+    base_dir = tmp_path / "agentpm-home"
+    base_dir.mkdir(parents=True)
+    lock_path = base_dir / "bundle-lock.json"
+    lock_path.write_text("{not-valid-json", encoding="utf-8")
+
+    report = run_doctor(adapters=[], base_dir=base_dir, scope="global")
+
+    assert report.has_failures
+    lock_checks = [check for check in report.checks if check.category == "Bundle Lock"]
+    assert len(lock_checks) == 1
+    assert lock_checks[0].target == str(lock_path)
+    assert lock_checks[0].status == "fail"
+    assert "Invalid bundle lock:" in lock_checks[0].detail

@@ -70,6 +70,10 @@ def _prompt_secret_env(server_name: str, env_key: str) -> str:
     )
 
 
+def _collect_bundle_skill_names(bundle: BundleManifest) -> list[str]:
+    return list(dict.fromkeys([*bundle.skills, *(entry.name for entry in bundle.skill_sources)]))
+
+
 def _preview_bundle(bundle: BundleManifest) -> None:
     table = Table(title=f"Bundle Preview: {bundle.name} (v{bundle.version})")
     table.add_column("MCP Server", style="cyan")
@@ -94,11 +98,7 @@ def _preview_bundle(bundle: BundleManifest) -> None:
         plugin_names = ", ".join(plugin.name for plugin in bundle.plugins)
         console.print(f"[cyan]Plugins:[/cyan] {plugin_names}")
 
-    skill_names = (
-        [entry.name for entry in bundle.skill_sources]
-        if bundle.skill_sources
-        else bundle.skills
-    )
+    skill_names = _collect_bundle_skill_names(bundle)
     if skill_names:
         console.print(f"[cyan]Skills:[/cyan] {', '.join(skill_names)}")
 
@@ -557,7 +557,7 @@ def bundle_export(
     summary.add_row("Output File", str(output))
     summary.add_row("MCP Servers", str(len(bundle.mcp_servers)))
     summary.add_row("Plugins", str(len(bundle.plugins)))
-    summary.add_row("Skills", str(len(bundle.skill_sources) or len(bundle.skills)))
+    summary.add_row("Skills", str(len(_collect_bundle_skill_names(bundle))))
     summary.add_row(
         "Required Env",
         ", ".join(bundle.required_env) if bundle.required_env else "none",

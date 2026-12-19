@@ -884,8 +884,10 @@ def _stage_bundle_skill_entry(
             for skill in installed_validation.skills
             if skill.frontmatter.name == entry.name or Path(skill.directory).name == entry.name
         ]
-        if matched:
-            selected_skills = matched
+        if not matched:
+            shutil.rmtree(install_path, ignore_errors=True)
+            raise BundleError(f"Skill '{entry.name}' not found in '{entry.source}'")
+        selected_skills = matched
 
     skill_paths: dict[str, Path] = {}
     for skill in selected_skills:

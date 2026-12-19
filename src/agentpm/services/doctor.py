@@ -433,8 +433,15 @@ def _check_bundle_lock(base_dir: Path) -> list[DiagnosticCheck]:
         return []
     try:
         lock = BundleLock.model_validate_json(lock_path.read_text(encoding="utf-8"))
-    except (OSError, ValidationError, ValueError):
-        return []
+    except (OSError, ValidationError, ValueError) as exc:
+        return [
+            DiagnosticCheck(
+                category="Bundle Lock",
+                target=str(lock_path),
+                status="fail",
+                detail=f"Invalid bundle lock: {exc}",
+            )
+        ]
 
     checks: list[DiagnosticCheck] = []
     for entry in lock.bundles.values():

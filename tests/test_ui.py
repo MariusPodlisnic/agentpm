@@ -12,6 +12,8 @@ from agentpm.models import (
     BundleLockEntry,
     BundleManifest,
     BundleMcpServer,
+    BundlePluginEntry,
+    BundleSkillEntry,
     BundleSwitchResult,
     CuratedBundle,
     DiagnosticCheck,
@@ -25,7 +27,7 @@ from agentpm.models import (
     UninstallResult,
 )
 from agentpm.services.bundles import load_curated_bundles
-from agentpm.ui.app import AgentPmApp, DoctorModal, InstallModal
+from agentpm.ui.app import AgentPmApp, DoctorModal, InstallModal, _format_bundle_preview
 
 
 def test_tui_renders_search_results_and_preview_pane() -> None:
@@ -692,5 +694,91 @@ def test_tui_installed_tab_activates_bundle_and_runs_doctor(tmp_path: Path) -> N
             await pilot.pause()
             assert doctor_called is True
             assert isinstance(app.screen, DoctorModal)
+
+    asyncio.run(run())
+
+
+def test_tui_bundle_preview_and_install_modal_include_plugin_skills_and_server_env() -> None:
+    curated = CuratedBundle(
+        source="unity-stack",
+        manifest=BundleManifest(
+            name="unity-stack",
+            version="1.0.0",
+            description="Combined bundle.",
+            plugins=[
+                BundlePluginEntry(
+                    name="unity-plugin",
+                    source="acme/unity-plugin",
+                    skills=["plugin-skill", "shared-skill"],
+                )
+            ],
+            skills=["plugin-skill", "shared-skill"],
+            skill_sources=[
+                BundleSkillEntry(name="shared-skill", source="acme/skills:shared-skill"),
+                BundleSkillEntry(name="extra-skill", source="acme/skills:extra-skill"),
+            ],
+            mcp_servers={
+                "cloud-docs": BundleMcpServer(
+                    name="cloud-docs",
+                    transport="streamable-http",
+                    url="https://docs.example.com/mcp",
+                    required_env=["TOP_KEY", "SERVER_ONLY_KEY"],
+                )
+            },
+            required_env=["TOP_KEY"],
+        ),
+    )
+
+    formatted = _format_bundle_preview(curated)
+    assert "Skills: plugin-skill, shared-skill, extra-skill" in formatted
+
+    discover_bundle_entry = RegistryEntry(
+        name="unity-stack",
+        item_type="Bundle",
+        transport="n/a",
+        source="Curated Bundles",
+        description="Combined bundle.",
+        required_env=["TOP_KEY"],
+    )
+
+    def fake_search(q: str, limit: int = 20, bypass_cache: bool = False) -> SearchResponse:
+        _ = (limit, bypass_cache)
+        return SearchResponse(query=q, results=[discover_bundle_entry])
+
+    async def run() -> None:
+        app = AgentPmApp(
+            search_fn=fake_search,
+            load_bundles_fn=lambda: ([curated], []),
+            list_installed_fn=lambda: [],
+            list_bundles_fn=lambda: BundleLock(),
+            detected_clients_fn=lambda: ["cursor"],
+        )
+        async with app.run_test(size=(100, 30)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+            results = app.query_one("#results-list", ListView)
+            results.focus()
+            await pilot.press("i")
+            await pilot.pause()
+            assert isinstance(app.screen, InstallModal)
+            assert isinstance(app.screen.query_one("#env-TOP_KEY", Input), Input)
+            assert isinstance(app.screen.query_one("#env-SERVER_ONLY_KEY", Input), Input)
+            await pilot.press("escape")
+            await pilot.pause()
+
+            tabs = app.query_one("#main-tabs", TabbedContent)
+            tabs.active = "bundles-tab"
+            await pilot.pause()
+            bundle_preview = str(app.query_one("#bundle-preview-content", Static).render())
+            assert "plugin-skill, shared-skill, extra-skill" in bundle_preview
+
+            bundles_list = app.query_one("#bundles-list", ListView)
+            bundles_list.focus()
+            await pilot.press("i")
+            await pilot.pause()
+            assert isinstance(app.screen, InstallModal)
+            assert isinstance(app.screen.query_one("#env-TOP_KEY", Input), Input)
+            assert isinstance(app.screen.query_one("#env-SERVER_ONLY_KEY", Input), Input)
 
     asyncio.run(run())

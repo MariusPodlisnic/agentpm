@@ -12,6 +12,8 @@ from agentpm.adapters import (
     VsCodeAdapter,
 )
 from agentpm.models import (
+    BundleLock,
+    BundleLockEntry,
     McpConfig,
     McpRegistryEnvVar,
     McpRegistryPackage,
@@ -27,6 +29,7 @@ from agentpm.services.installer import (
     expand_mcp_variables,
     install_plugin,
     list_installed,
+    resolve_mcp_env_secrets,
     sanitize_registry_install_name,
     synthesize_mcp_config,
     uninstall_plugin,
@@ -792,3 +795,214 @@ def test_install_remote_registry_server_in_project_scope_and_github_shorthand_fa
     uninstalled = installer.uninstall("plugin-repo", adapters=[vs_adapter])
     assert uninstalled.removed_skills == {"vscode": ["demo-skill"]}
     assert not (project / ".github" / "skills" / "demo-skill").exists()
+
+
+def test_install_resolves_and_formats_env_and_embedded_header_placeholders(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plugin_root = tmp_path / "header-env-plugin"
+    plugin_root.mkdir()
+    (plugin_root / "plugin.json").write_text(
+        json.dumps(
+            {
+                "$schema": "https://agentplugins.dev/schemas/plugin.v1.json",
+                "name": "header-env-plugin",
+                "version": "1.0.0",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (plugin_root / "mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "app-srv": {
+                        "transport": "stdio",
+                        "command": "npx",
+                        "args": ["-y", "@acme/app"],
+                        "env": {
+                            "ORG_TOKEN": "${MY_ORG_TOKEN}",
+                            "BLANK_KEY": "",
+                            "STATIC_VAL": "keep",
+                        },
+                    },
+                    "docs-srv": {
+                        "transport": "streamable-http",
+                        "url": "https://docs.acme.example/mcp",
+                        "headers": {
+                            "Authorization": "Bearer ${DOCS_KEY}",
+                            "X-Bare": "${BARE_TOKEN}",
+                            "X-Static": "v1",
+                        },
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    project = tmp_path / "proj"
+    project.mkdir()
+    vs_adapter = VsCodeAdapter(scope="project", project_dir=project, home_dir=tmp_path)
+    cursor_adapter = CursorAdapter(scope="project", project_dir=project, home_dir=tmp_path)
+    project_installer = PluginInstaller(scope="project", project_dir=project)
+
+    project_installer.install(str(plugin_root), adapters=[vs_adapter, cursor_adapter])
+    vs_project_data = json.loads((project / ".vscode" / "mcp.json").read_text(encoding="utf-8"))
+    cursor_project_data = json.loads((project / ".cursor" / "mcp.json").read_text(encoding="utf-8"))
+
+    assert vs_project_data["servers"]["app-srv"]["env"] == {
+        "ORG_TOKEN": "${env:MY_ORG_TOKEN}",
+        "BLANK_KEY": "${env:BLANK_KEY}",
+        "STATIC_VAL": "keep",
+    }
+    assert vs_project_data["servers"]["docs-srv"]["headers"] == {
+        "Authorization": "Bearer ${env:DOCS_KEY}",
+        "X-Bare": "${env:BARE_TOKEN}",
+        "X-Static": "v1",
+    }
+    assert cursor_project_data["mcpServers"]["app-srv"]["env"] == {
+        "ORG_TOKEN": "${MY_ORG_TOKEN}",
+        "BLANK_KEY": "${BLANK_KEY}",
+        "STATIC_VAL": "keep",
+    }
+    assert cursor_project_data["mcpServers"]["docs-srv"]["headers"] == {
+        "Authorization": "Bearer ${DOCS_KEY}",
+        "X-Bare": "${BARE_TOKEN}",
+        "X-Static": "v1",
+    }
+
+    global_base = tmp_path / "global-agentpm"
+    global_cursor_cfg = tmp_path / "global-cursor" / "mcp.json"
+    global_cursor = CursorAdapter(config_path=global_cursor_cfg)
+    global_installer = PluginInstaller(base_dir=global_base, scope="global")
+
+    prompted: list[tuple[str, str]] = []
+
+    def secret_prompt(server_name: str, env_key: str) -> str:
+        prompted.append((server_name, env_key))
+        return f"secret-{env_key}"
+
+    global_installer.install(
+        str(plugin_root),
+        adapters=[global_cursor],
+        secret_prompt=secret_prompt,
+    )
+    assert prompted == [
+        ("app-srv", "MY_ORG_TOKEN"),
+        ("app-srv", "BLANK_KEY"),
+        ("docs-srv", "DOCS_KEY"),
+        ("docs-srv", "BARE_TOKEN"),
+    ]
+    global_data = json.loads(global_cursor_cfg.read_text(encoding="utf-8"))
+    assert global_data["mcpServers"]["app-srv"]["env"] == {
+        "ORG_TOKEN": "secret-MY_ORG_TOKEN",
+        "BLANK_KEY": "secret-BLANK_KEY",
+        "STATIC_VAL": "keep",
+    }
+    assert global_data["mcpServers"]["docs-srv"]["headers"] == {
+        "Authorization": "Bearer secret-DOCS_KEY",
+        "X-Bare": "secret-BARE_TOKEN",
+        "X-Static": "v1",
+    }
+
+    with pytest.raises(MissingEnvSecretError, match="DOCS_KEY"):
+        resolve_mcp_env_secrets(
+            McpConfig.model_validate(
+                {
+                    "mcpServers": {
+                        "remote": {
+                            "transport": "streamable-http",
+                            "url": "https://example.com/mcp",
+                            "headers": {"Authorization": "Bearer ${DOCS_KEY}"},
+                        }
+                    }
+                }
+            ),
+            secret_prompt=None,
+        )
+
+    monkeypatch.setenv("DOCS_KEY", "env-docs-token")
+    monkeypatch.setenv("Authorization", "Bearer env-auth-token")
+    resolved_from_env = resolve_mcp_env_secrets(
+        McpConfig.model_validate(
+            {
+                "mcpServers": {
+                    "embedded": {
+                        "transport": "streamable-http",
+                        "url": "https://example.com/a",
+                        "headers": {"Authorization": "Bearer ${DOCS_KEY}"},
+                    },
+                    "bare": {
+                        "transport": "sse",
+                        "url": "https://example.com/b",
+                        "headers": {"Authorization": "${Authorization}"},
+                    },
+                }
+            }
+        ),
+        secret_prompt=None,
+    )
+    assert resolved_from_env.mcp_servers["embedded"].headers == {
+        "Authorization": "Bearer env-docs-token"
+    }
+    assert resolved_from_env.mcp_servers["bare"].headers == {
+        "Authorization": "Bearer env-auth-token"
+    }
+
+
+def test_uninstall_standalone_plugin_preserves_skills_owned_by_active_bundle(
+    tmp_path: Path,
+) -> None:
+    base_dir = tmp_path / "agentpm-home"
+    cursor_cfg = tmp_path / "cursor" / "mcp.json"
+    cursor_skills = tmp_path / "cursor" / "skills"
+    cursor = CursorAdapter(config_path=cursor_cfg, skills_dir=cursor_skills)
+    installer = PluginInstaller(base_dir=base_dir, scope="global")
+
+    active_skill_src = tmp_path / "src-shared-skill"
+    active_skill_src.mkdir()
+    (active_skill_src / "SKILL.md").write_text(
+        "---\nname: shared-skill\ndescription: Shared with active bundle.\n---\n",
+        encoding="utf-8",
+    )
+    inactive_skill_src = tmp_path / "src-inactive-skill"
+    inactive_skill_src.mkdir()
+    (inactive_skill_src / "SKILL.md").write_text(
+        "---\nname: inactive-only-skill\ndescription: Only in inactive bundle.\n---\n",
+        encoding="utf-8",
+    )
+
+    installer.install(str(active_skill_src), adapters=[cursor])
+    installer.install(str(inactive_skill_src), adapters=[cursor])
+    assert (cursor_skills / "shared-skill" / "SKILL.md").is_file()
+    assert (cursor_skills / "inactive-only-skill" / "SKILL.md").is_file()
+
+    lock = BundleLock(
+        active_bundle="active-pack",
+        bundles={
+            "active-pack": BundleLockEntry(
+                name="active-pack",
+                source="local",
+                active=True,
+                skill_names=["shared-skill"],
+            ),
+            "inactive-pack": BundleLockEntry(
+                name="inactive-pack",
+                source="local",
+                active=False,
+                skill_names=["inactive-only-skill"],
+            ),
+        },
+    )
+    (base_dir / "bundle-lock.json").write_text(lock.model_dump_json(), encoding="utf-8")
+
+    shared_uninstall = installer.uninstall("shared-skill", adapters=[cursor])
+    assert shared_uninstall.removed_files is True
+    assert shared_uninstall.removed_skills == {}
+    assert (cursor_skills / "shared-skill" / "SKILL.md").is_file()
+
+    inactive_uninstall = installer.uninstall("inactive-only-skill", adapters=[cursor])
+    assert inactive_uninstall.removed_skills == {"cursor": ["inactive-only-skill"]}
+    assert not (cursor_skills / "inactive-only-skill").exists()

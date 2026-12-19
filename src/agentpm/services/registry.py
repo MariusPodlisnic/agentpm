@@ -1,5 +1,6 @@
 import hashlib
 import os
+import re
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -29,6 +30,7 @@ OFFICIAL_REGISTRY_META_KEY: str = "io.modelcontextprotocol.registry/official"
 DEFAULT_CACHE_TTL_SECONDS: float = 900.0
 DEFAULT_HTTP_TIMEOUT_SECONDS: float = 10.0
 MAX_SKILL_FETCHES_PER_SEARCH: int = 10
+_GITHUB_FULL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
 VALID_SEARCH_FILTERS: tuple[SearchItemFilter, ...] = (
     "all",
     "mcp",
@@ -61,6 +63,21 @@ def _is_safe_repo_path(path: str) -> bool:
     if not stripped or stripped.startswith("/") or "\\" in stripped:
         return False
     return ".." not in Path(stripped).parts
+
+
+def _is_safe_github_full_name(full_name: str) -> bool:
+    if not _GITHUB_FULL_NAME_RE.fullmatch(full_name):
+        return False
+    return all(".." not in segment for segment in full_name.split("/"))
+
+
+def _is_safe_skill_name(name: str) -> bool:
+    stripped = name.strip()
+    if not stripped or stripped != name:
+        return False
+    if any(bad in stripped for bad in ("/", "\\", ":", "..")):
+        return False
+    return not stripped.startswith(".")
 
 
 def _extract_skill_paths(tree_items: object) -> list[str]:
@@ -536,7 +553,7 @@ class RegistryService:
             if not isinstance(repo, dict):
                 continue
             full_name = repo.get("full_name")
-            if not isinstance(full_name, str) or not full_name.strip():
+            if not isinstance(full_name, str) or not _is_safe_github_full_name(full_name):
                 continue
             raw_topics = repo.get("topics")
             topics = (
@@ -567,11 +584,13 @@ class RegistryService:
         *,
         allow_network: bool = True,
     ) -> list[str] | None:
+        if not _is_safe_github_full_name(full_name):
+            return []
         cache_path = self._cache_file_path("github_tree", full_name, 1)
         if not bypass_cache:
             cached = self._read_model_cache(cache_path, _TreeCacheEntry)
             if cached is not None:
-                return cached.paths
+                return [path for path in cached.paths if _is_safe_repo_path(path)]
         if not allow_network:
             return None
 
@@ -599,6 +618,8 @@ class RegistryService:
         *,
         allow_network: bool = True,
     ) -> RegistryEntry | None:
+        if not _is_safe_github_full_name(repo_entry.name) or not _is_safe_repo_path(skill_path):
+            return None
         cache_key = f"{repo_entry.name}:{skill_path}"
         cache_path = self._cache_file_path("github_skill", cache_key, 1)
         if not bypass_cache:
@@ -619,6 +640,13 @@ class RegistryService:
         try:
             frontmatter = parse_skill_frontmatter(response.text.lstrip("\ufeff"))
         except (ValueError, ValidationError):
+            self._write_model_cache(
+                cache_path,
+                _SkillCacheEntry(cached_at=self._clock(), entry=None),
+            )
+            return None
+
+        if not _is_safe_skill_name(frontmatter.name):
             self._write_model_cache(
                 cache_path,
                 _SkillCacheEntry(cached_at=self._clock(), entry=None),
@@ -672,6 +700,9 @@ class RegistryService:
                 rate_limited or _is_rate_limit_error(exc),
                 warnings,
             )
+        except ValueError as exc:
+            warnings.append(f"GitHub tree lookup failed for '{repo_entry.name}': {exc}")
+            return [], 0, True, remaining_budget, rate_limited, warnings
 
         if skill_paths is None:
             return [], 0, True, remaining_budget, rate_limited, warnings
@@ -823,7 +854,7 @@ class RegistryService:
         if item_type in ("all", "mcp"):
             try:
                 results.extend(self.search_mcp_registry(query, limit=limit))
-            except httpx.HTTPError as exc:
+            except (httpx.HTTPError, ValueError) as exc:
                 warnings.append(f"MCP Registry query failed: {exc}")
 
         if item_type in ("all", "skill", "plugin"):
@@ -837,7 +868,7 @@ class RegistryService:
                 )
                 results.extend(expanded)
                 warnings.extend(skill_warnings)
-            except httpx.HTTPError as exc:
+            except (httpx.HTTPError, ValueError) as exc:
                 warnings.append(f"GitHub search query failed: {exc}")
 
         if item_type in ("all", "bundle"):

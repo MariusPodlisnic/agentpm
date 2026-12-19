@@ -31,6 +31,7 @@ from agentpm.models import (
     BundleInstallResult,
     BundleLock,
     BundleLockEntry,
+    BundleManifest,
     BundleSwitchResult,
     CuratedBundle,
     DoctorReport,
@@ -199,6 +200,21 @@ def _format_entry_preview(entry: RegistryEntry, readme_text: str) -> str:
     return "\n".join(sections)
 
 
+def _collect_bundle_required_env(manifest: BundleManifest) -> list[str]:
+    return list(
+        dict.fromkeys(
+            [
+                *manifest.required_env,
+                *(
+                    key
+                    for server in manifest.mcp_servers.values()
+                    for key in server.required_env
+                ),
+            ]
+        )
+    )
+
+
 def _format_bundle_preview(curated: CuratedBundle) -> str:
     manifest = curated.manifest
     lines = [
@@ -222,10 +238,8 @@ def _format_bundle_preview(curated: CuratedBundle) -> str:
         plugin_names = ", ".join(plugin.name for plugin in manifest.plugins)
         lines.append(f"\nPlugins: {plugin_names}")
 
-    skills = (
-        [entry.name for entry in manifest.skill_sources]
-        if manifest.skill_sources
-        else manifest.skills
+    skills = list(
+        dict.fromkeys([*manifest.skills, *(entry.name for entry in manifest.skill_sources)])
     )
     if skills:
         lines.append(f"\nSkills: {', '.join(skills)}")
@@ -1202,7 +1216,7 @@ class AgentPmApp(App[None]):
                 curated.manifest.name,
                 curated.source,
                 _format_bundle_preview(curated),
-                curated.manifest.required_env,
+                _collect_bundle_required_env(curated.manifest),
             )
             return
 
@@ -1223,7 +1237,9 @@ class AgentPmApp(App[None]):
                 else _format_entry_preview(entry, entry.description)
             )
             required_env = (
-                matched.manifest.required_env if matched is not None else entry.required_env
+                _collect_bundle_required_env(matched.manifest)
+                if matched is not None
+                else entry.required_env
             )
             self._launch_bundle_install_modal(
                 entry.name,

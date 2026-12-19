@@ -4,12 +4,13 @@ from typing import Any
 import httpx
 import pytest
 
-from agentpm.models import BundleManifest, BundleMcpServer, CuratedBundle
+from agentpm.models import BundleManifest, BundleMcpServer, CuratedBundle, RegistryEntry
 from agentpm.services.registry import (
     DEFAULT_CACHE_TTL_SECONDS,
     GITHUB_REPO_SEARCH_URL,
     MCP_REGISTRY_URL,
     RegistryService,
+    _TreeCacheEntry,
 )
 
 
@@ -967,3 +968,204 @@ def test_search_stops_github_tree_requests_once_skill_budget_exhausted(
     )
     assert direct == ([], 0, False, 0, False, [])
     assert len(tree_urls) == 1
+
+
+def test_search_degrades_gracefully_on_non_json_http_200_responses(tmp_path: Path) -> None:
+    def mcp_bad_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.startswith(MCP_REGISTRY_URL):
+            return httpx.Response(200, text="<html>bad gateway</html>")
+        if url.startswith(GITHUB_REPO_SEARCH_URL):
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "full_name": "acme/demo-plugin",
+                            "description": "Demo plugin.",
+                            "html_url": "https://github.com/acme/demo-plugin",
+                            "topics": ["agent-plugin"],
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, json={"tree": []})
+
+    mcp_bad_service = RegistryService(
+        client=httpx.Client(transport=httpx.MockTransport(mcp_bad_handler)),
+        cache_dir=tmp_path / "cache-mcp-bad",
+        curated_bundles_fn=lambda: ([], []),
+    )
+    mcp_bad_resp = mcp_bad_service.search("demo", item_type="all")
+    assert any(entry.name == "acme/demo-plugin" for entry in mcp_bad_resp.results)
+    assert any("MCP Registry query failed" in w for w in mcp_bad_resp.warnings)
+
+    def gh_bad_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.startswith(MCP_REGISTRY_URL):
+            return httpx.Response(
+                200,
+                json={
+                    "servers": [
+                        {
+                            "server": {
+                                "name": "io.example/fs",
+                                "description": "Active MCP.",
+                                "packages": [{"transport": {"type": "stdio"}}],
+                            },
+                            "_meta": {
+                                "io.modelcontextprotocol.registry/official": {
+                                    "status": "active",
+                                    "isLatest": True,
+                                }
+                            },
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, text="<html>github maintenance</html>")
+
+    gh_bad_service = RegistryService(
+        client=httpx.Client(transport=httpx.MockTransport(gh_bad_handler)),
+        cache_dir=tmp_path / "cache-gh-bad",
+        curated_bundles_fn=lambda: ([], []),
+    )
+    gh_bad_resp = gh_bad_service.search("fs", item_type="all")
+    assert any(entry.name == "io.example/fs" for entry in gh_bad_resp.results)
+    assert any("GitHub search query failed" in w for w in gh_bad_resp.warnings)
+
+    def tree_bad_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.startswith(MCP_REGISTRY_URL):
+            return httpx.Response(200, json={"servers": []})
+        if url.startswith(GITHUB_REPO_SEARCH_URL):
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "full_name": "acme/dev-skills",
+                            "description": "Skills repo",
+                            "html_url": "https://github.com/acme/dev-skills",
+                            "topics": ["agent-skills"],
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, text="not-json-tree")
+
+    tree_bad_service = RegistryService(
+        client=httpx.Client(transport=httpx.MockTransport(tree_bad_handler)),
+        cache_dir=tmp_path / "cache-tree-bad",
+        curated_bundles_fn=lambda: ([], []),
+    )
+    tree_bad_resp = tree_bad_service.search("skills", item_type="all")
+    assert any(entry.name == "acme/dev-skills" for entry in tree_bad_resp.results)
+    assert any("GitHub tree lookup failed" in w for w in tree_bad_resp.warnings)
+
+
+def test_search_github_skips_unsafe_full_name_skill_name_and_cached_tree_paths(
+    tmp_path: Path,
+) -> None:
+    requested_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        requested_urls.append(url)
+        if url.startswith(GITHUB_REPO_SEARCH_URL):
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {"full_name": "../evil", "topics": ["agent-skills"]},
+                        {"full_name": "acme/repo?x=1", "topics": ["agent-skills"]},
+                        {"full_name": "acme/repo#frag", "topics": ["agent-skills"]},
+                        {"full_name": "acme/bad repo", "topics": ["agent-skills"]},
+                        {"full_name": "acme/sub/extra", "topics": ["agent-skills"]},
+                        {
+                            "full_name": "acme/valid-skills",
+                            "description": "Valid repo",
+                            "html_url": "https://github.com/acme/valid-skills",
+                            "topics": ["agent-skills"],
+                        },
+                    ]
+                },
+            )
+        if url == "https://api.github.com/repos/acme/valid-skills/git/trees/HEAD?recursive=1":
+            return httpx.Response(
+                200,
+                json={
+                    "tree": [
+                        {"path": "skills/slash/SKILL.md", "type": "blob"},
+                        {"path": "skills/backslash/SKILL.md", "type": "blob"},
+                        {"path": "skills/colon/SKILL.md", "type": "blob"},
+                        {"path": "skills/dotdot/SKILL.md", "type": "blob"},
+                        {"path": "skills/leading-dot/SKILL.md", "type": "blob"},
+                        {"path": "skills/ok-skill/SKILL.md", "type": "blob"},
+                    ]
+                },
+            )
+        if url.endswith("skills/slash/SKILL.md"):
+            return httpx.Response(200, text="---\nname: bad/name\ndescription: Bad.\n---\n")
+        if url.endswith("skills/backslash/SKILL.md"):
+            return httpx.Response(200, text="---\nname: bad\\name\ndescription: Bad.\n---\n")
+        if url.endswith("skills/colon/SKILL.md"):
+            return httpx.Response(200, text="---\nname: bad:name\ndescription: Bad.\n---\n")
+        if url.endswith("skills/dotdot/SKILL.md"):
+            return httpx.Response(200, text="---\nname: bad..name\ndescription: Bad.\n---\n")
+        if url.endswith("skills/leading-dot/SKILL.md"):
+            return httpx.Response(200, text="---\nname: .hidden\ndescription: Bad.\n---\n")
+        if url.endswith("skills/ok-skill/SKILL.md"):
+            return httpx.Response(200, text="---\nname: ok-skill\ndescription: Safe skill.\n---\n")
+        return httpx.Response(200, json={"servers": []})
+
+    service = RegistryService(
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+        cache_dir=tmp_path / "cache",
+        curated_bundles_fn=lambda: ([], []),
+    )
+
+    resp = service.search("skill", item_type="skill")
+    assert [entry.name for entry in resp.results] == ["acme/valid-skills:ok-skill"]
+    assert all(
+        "evil" not in u and "?x=1" not in u and "#frag" not in u and "bad%20repo" not in u
+        for u in requested_urls
+        if "/repos/" in u
+    )
+
+    assert (
+        service._fetch_github_tree_skill_paths("acme/bad?x=1", bypass_cache=True) == []
+    )
+    assert (
+        service._fetch_github_skill_entry(
+            RegistryEntry(
+                name="../evil",
+                item_type="Skill",
+                transport="n/a",
+                source="GitHub",
+            ),
+            "skills/ok/SKILL.md",
+            bypass_cache=True,
+        )
+        is None
+    )
+
+    tree_cache_path = service._cache_file_path("github_tree", "acme/cached-repo", 1)
+    service._write_model_cache(
+        tree_cache_path,
+        _TreeCacheEntry(
+            cached_at=service._clock(),
+            paths=[
+                "../escape/SKILL.md",
+                "/abs/SKILL.md",
+                "skills\\win\\SKILL.md",
+                "skills/safe/SKILL.md",
+            ],
+        ),
+    )
+    cached_paths = service._fetch_github_tree_skill_paths(
+        "acme/cached-repo",
+        bypass_cache=False,
+        allow_network=False,
+    )
+    assert cached_paths == ["skills/safe/SKILL.md"]

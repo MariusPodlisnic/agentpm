@@ -12,6 +12,8 @@ from agentpm.models import (
     BundleLock,
     BundleLockEntry,
     BundleManifest,
+    BundlePluginEntry,
+    BundleSkillEntry,
     BundleSwitchResult,
     DiagnosticCheck,
     DoctorReport,
@@ -1000,3 +1002,66 @@ def test_cli_doctor_passes_scope_option(monkeypatch: pytest.MonkeyPatch) -> None
 
     invalid_res = runner.invoke(app, ["doctor", "--scope", "invalid"])
     assert invalid_res.exit_code != 0
+
+
+def test_cli_bundle_preview_and_export_combine_plugin_skills_and_skill_sources(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle_file = tmp_path / "combined-bundle.json"
+    bundle = BundleManifest(
+        name="combined-bundle",
+        version="1.0.0",
+        plugins=[
+            BundlePluginEntry(
+                name="core-plugin",
+                source="acme/core-plugin",
+                skills=["plugin-only-skill", "shared-skill"],
+            )
+        ],
+        skills=["plugin-only-skill", "shared-skill"],
+        skill_sources=[
+            BundleSkillEntry(name="shared-skill", source="./skills/shared"),
+            BundleSkillEntry(name="standalone-skill", source="./skills/standalone"),
+        ],
+    )
+    bundle_file.write_text(bundle.model_dump_json(by_alias=True), encoding="utf-8")
+
+    preview_res = runner.invoke(
+        app,
+        ["bundle", "install", str(bundle_file), "--to", "cursor"],
+        input="n\n",
+    )
+    assert preview_res.exit_code == 0
+    assert "plugin-only-skill" in preview_res.output
+    assert "shared-skill" in preview_res.output
+    assert "standalone-skill" in preview_res.output
+
+    exported_manifest = BundleManifest(
+        name="exported-combined",
+        plugins=[
+            BundlePluginEntry(
+                name="core-plugin",
+                source="acme/core-plugin",
+                skills=["plugin-only-skill"],
+            )
+        ],
+        skills=["plugin-only-skill", "standalone-skill"],
+        skill_sources=[
+            BundleSkillEntry(name="standalone-skill", source="./skills/standalone"),
+        ],
+    )
+    monkeypatch.setattr(cli, "resolve_target_adapters", lambda target_clients=None: [])
+    monkeypatch.setattr(
+        cli,
+        "export_bundle",
+        lambda adapters, name, output_path, scope="global": exported_manifest,
+    )
+
+    export_res = runner.invoke(
+        app,
+        ["bundle", "export", "--name", "exported-combined", "--output", str(tmp_path / "out.json")],
+    )
+    assert export_res.exit_code == 0
+    assert "│ Skills" in export_res.output
+    assert "│ 2" in export_res.output
